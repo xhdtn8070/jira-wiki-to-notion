@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from diagram_utils import asset_key
 from link_utils import canonicalize_url, extract_document_links
 from normalize_confluence_page import derive_diagram_assets
 
@@ -95,6 +96,12 @@ def run_python_script(script_path: Path, args: list[str]) -> None:
     subprocess.run([sys.executable, str(script_path), *args], check=True)
 
 
+def maybe_load_json(path: Path | None) -> dict[str, Any] | None:
+    if not path or not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def ensure_source_page(args: argparse.Namespace, bundle_dir: Path, scripts_dir: Path) -> Path:
     source_dest = bundle_dir / "source-page.json"
     if args.source_page_json:
@@ -130,6 +137,102 @@ def ensure_normalized(args: argparse.Namespace, bundle_dir: Path, scripts_dir: P
         ["--input", str(source_page_json), "--output", str(normalized_dest)],
     )
     return normalized_dest
+
+
+def ensure_diagram_download_report(
+    args: argparse.Namespace,
+    bundle_dir: Path,
+    scripts_dir: Path,
+    source_page_json: Path,
+) -> tuple[Path | None, Path | None]:
+    if args.diagram_delivery_mode not in {"upload_to_notion", "archive_only"}:
+        return None, None
+
+    raw_dir = bundle_dir / "diagrams" / "raw"
+    report_path = bundle_dir / "diagram-download-report.json"
+
+    if args.diagram_download_report:
+        report_source = Path(args.diagram_download_report).expanduser()
+        shutil.copy2(report_source, report_path)
+        if args.diagram_raw_dir:
+            source_raw_dir = Path(args.diagram_raw_dir).expanduser()
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            for item in source_raw_dir.iterdir():
+                if item.is_file():
+                    shutil.copy2(item, raw_dir / item.name)
+        return report_path, raw_dir if raw_dir.exists() else None
+
+    if args.source_mode != "live_jira":
+        return None, None
+
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    download_args = [
+        "--source-page-json",
+        str(source_page_json),
+        "--output-dir",
+        str(raw_dir),
+        "--report",
+        str(report_path),
+    ]
+    if args.insecure:
+        download_args.append("--insecure")
+    run_python_script(scripts_dir / "download_diagram_sources.py", download_args)
+    return report_path, raw_dir
+
+
+def copy_diagram_sync_report(report_path: str | None, bundle_dir: Path) -> Path | None:
+    if not report_path:
+        return None
+    source = Path(report_path).expanduser()
+    dest = bundle_dir / "diagram-sync-report.json"
+    shutil.copy2(source, dest)
+    return dest
+
+
+def merge_diagram_assets(
+    diagram_assets: list[dict[str, Any]],
+    download_report: dict[str, Any] | None,
+    sync_report: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    downloads_by_key: dict[str, list[dict[str, Any]]] = {}
+    for item in (download_report or {}).get("downloads", []):
+        downloads_by_key.setdefault(asset_key(item.get("filename") or ""), []).append(item)
+
+    sync_by_key: dict[str, dict[str, Any]] = {}
+    for item in (sync_report or {}).get("assets", []):
+        sync_by_key[asset_key(item.get("primary_label") or "")] = item
+
+    merged: list[dict[str, Any]] = []
+    for asset in diagram_assets:
+        enriched = dict(asset)
+        raw_local_paths: list[str] = []
+        for filename in asset.get("raw_files", []):
+            for record in downloads_by_key.get(asset_key(filename), []):
+                stored_path = str(record.get("stored_path") or "").strip()
+                if stored_path:
+                    raw_local_paths.append(stored_path)
+        raw_local_paths = dedupe(raw_local_paths)
+
+        sync = sync_by_key.get(asset_key(asset.get("primary_label") or ""))
+        upload_status = "image_only"
+        uploaded_files: list[str] = []
+        image_only_marked = False
+        if asset.get("raw_available"):
+            upload_status = "archived_only"
+            if sync:
+                upload_status = str(sync.get("status") or upload_status)
+                uploaded_files = [str(item) for item in sync.get("uploaded_files", []) if str(item).strip()]
+        else:
+            image_only_marked = bool(sync and sync.get("image_only_marked"))
+            if sync:
+                upload_status = str(sync.get("status") or upload_status)
+
+        enriched["local_raw_paths"] = raw_local_paths
+        enriched["notion_upload_status"] = upload_status
+        enriched["notion_uploaded_files"] = uploaded_files
+        enriched["image_only_marked"] = image_only_marked
+        merged.append(enriched)
+    return merged
 
 
 def analyze_document(text: str) -> dict[str, Any]:
@@ -242,6 +345,7 @@ def infer_manual_followups(
     normalized_source: dict[str, Any],
     diagram_assets: list[dict[str, Any]],
     evidence_mode: str,
+    diagram_delivery_mode: str,
     before_screenshot: Path | None,
     after_screenshot: Path | None,
     manual_items: list[str],
@@ -262,6 +366,13 @@ def infer_manual_followups(
             followups.append(f"Draw.io raw source unavailable for {asset['primary_label']}; archived as image-only.")
         if asset.get("rendered_available") and not asset.get("raw_available") and asset.get("asset_type") != "drawio":
             followups.append(f"Diagram-like visual {asset['primary_label']} is stored as image-only.")
+        if asset.get("raw_available") and diagram_delivery_mode == "upload_to_notion":
+            if asset.get("notion_upload_status") != "uploaded_to_notion":
+                followups.append(
+                    f"Draw.io raw source for {asset['primary_label']} was archived locally but not uploaded to Notion."
+                )
+        if not asset.get("raw_available") and not asset.get("image_only_marked"):
+            followups.append(f"Diagram {asset['primary_label']} needs an image-only marker in the Notion diagram section.")
 
     return dedupe(followups)
 
@@ -306,7 +417,7 @@ def build_change_report(
     if manifest["diagram_assets"]:
         for asset in manifest["diagram_assets"]:
             lines.append(
-                f"- `{asset['primary_label']}`: handling=`{asset['handling']}`, raw_available=`{str(asset['raw_available']).lower()}`, future_edit_risk=`{asset['future_edit_risk']}`"
+                f"- `{asset['primary_label']}`: handling=`{asset['handling']}`, raw_available=`{str(asset['raw_available']).lower()}`, future_edit_risk=`{asset['future_edit_risk']}`, notion_upload_status=`{asset.get('notion_upload_status', 'unknown')}`"
             )
     else:
         lines.append("- No diagram assets were detected.")
@@ -349,6 +460,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timestamp")
     parser.add_argument("--evidence-mode", choices=("required", "best_effort"), default="required")
     parser.add_argument("--diagram-mode", default="preserve_image_and_archive_raw")
+    parser.add_argument("--diagram-delivery-mode", choices=("upload_to_notion", "archive_only"), default="upload_to_notion")
+    parser.add_argument("--diagram-download-report")
+    parser.add_argument("--diagram-sync-report")
+    parser.add_argument("--diagram-raw-dir")
     parser.add_argument("--sharing-audience", default="general")
     parser.add_argument("--change-category", action="append", default=[])
     parser.add_argument("--manual-followup", action="append", default=[])
@@ -368,6 +483,8 @@ def main() -> None:
 
     source_page_json = ensure_source_page(args, bundle_dir, scripts_dir)
     source_normalized_json = ensure_normalized(args, bundle_dir, scripts_dir, source_page_json)
+    diagram_download_report_path, raw_diagram_dir = ensure_diagram_download_report(args, bundle_dir, scripts_dir, source_page_json)
+    diagram_sync_report_path = copy_diagram_sync_report(args.diagram_sync_report, bundle_dir)
 
     before_doc_dest = bundle_dir / "notion-before.md"
     after_doc_dest = bundle_dir / "notion-after.md"
@@ -390,10 +507,13 @@ def main() -> None:
     before_text = load_text(before_doc_dest)
     after_text = load_text(after_doc_dest)
     normalized_source = load_json(source_normalized_json)
-    diagram_assets = normalized_source.get("diagram_assets") or derive_diagram_assets(
+    base_diagram_assets = normalized_source.get("diagram_assets") or derive_diagram_assets(
         normalized_source.get("attachments", []),
         normalized_source.get("image_candidates", []),
     )
+    diagram_download_report = maybe_load_json(diagram_download_report_path)
+    diagram_sync_report = maybe_load_json(diagram_sync_report_path)
+    diagram_assets = merge_diagram_assets(base_diagram_assets, diagram_download_report, diagram_sync_report)
 
     before_info = analyze_document(before_text)
     after_info = analyze_document(after_text)
@@ -412,6 +532,7 @@ def main() -> None:
         normalized_source,
         diagram_assets,
         args.evidence_mode,
+        args.diagram_delivery_mode,
         before_screenshot_dest,
         after_screenshot_dest,
         args.manual_followup,
@@ -426,6 +547,9 @@ def main() -> None:
         "manifest": "manifest.json",
         "before_screenshot": "screenshots/before.png" if before_screenshot_dest else None,
         "after_screenshot": "screenshots/after.png" if after_screenshot_dest else None,
+        "diagram_download_report": "diagram-download-report.json" if diagram_download_report_path else None,
+        "diagram_sync_report": "diagram-sync-report.json" if diagram_sync_report_path else None,
+        "diagram_raw_dir": "diagrams/raw" if raw_diagram_dir and raw_diagram_dir.exists() else None,
     }
     artifacts = {key: value for key, value in artifacts.items() if value is not None}
 
@@ -439,6 +563,7 @@ def main() -> None:
         "source_mode": args.source_mode,
         "source_page_url": args.source_page_url,
         "diagram_mode": args.diagram_mode,
+        "diagram_delivery_mode": args.diagram_delivery_mode,
         "sharing_audience": args.sharing_audience,
         "confluence_page_id": normalized_source.get("source_page_id") or args.confluence_page_id or "unknown",
         "change_categories": change_categories,

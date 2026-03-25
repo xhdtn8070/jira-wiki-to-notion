@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from build_remediation_brief import build_brief
+from diagram_utils import DEFAULT_DIAGRAM_SECTION_TITLE, asset_key, extract_diagram_section
 from fetch_confluence_tree import extract_page_id
 from link_utils import canonicalize_url, extract_document_links
 
@@ -40,6 +41,7 @@ HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 PAGE_BLOCK_RE = re.compile(r"<page url=")
 MENTION_PAGE_RE = re.compile(r"<mention-page url=")
 IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
+FILE_RE = re.compile(r'<file\s+src="([^"]+)"[^>]*>(.*?)</file>', re.IGNORECASE | re.DOTALL)
 DATABASE_RE = re.compile(r"<database url=")
 NOTION_ID_RE = re.compile(r"([0-9a-f]{32})", re.IGNORECASE)
 MANUAL_FOLLOWUP_PATTERNS = (
@@ -171,6 +173,7 @@ def manual_followup_lines(text: str) -> list[str]:
 def analyze_document(text: str) -> dict[str, Any]:
     headings = extract_headings(text)
     links = extract_document_links(text)
+    diagram_section = extract_diagram_section(text, DEFAULT_DIAGRAM_SECTION_TITLE)
     html_tables = len(re.findall(r"<table(?:\s|>)", text, re.IGNORECASE))
     markdown_tables = count_markdown_tables(text)
     database_blocks = len(DATABASE_RE.findall(text))
@@ -185,6 +188,7 @@ def analyze_document(text: str) -> dict[str, Any]:
         "page_blocks": len(PAGE_BLOCK_RE.findall(text)),
         "mention_pages": len(MENTION_PAGE_RE.findall(text)),
         "images": len(IMAGE_RE.findall(text)),
+        "file_blocks": len(FILE_RE.findall(text)),
         "html_tables": html_tables,
         "markdown_tables": markdown_tables,
         "database_blocks": database_blocks,
@@ -193,6 +197,7 @@ def analyze_document(text: str) -> dict[str, Any]:
         "safe_provenance": bool(SAFE_PROVENANCE_RE.search(text)),
         "html_artifacts": sum(text.lower().count(pattern) for pattern in HTML_ARTIFACT_PATTERNS),
         "manual_followup_lines": manual_followup_lines(text),
+        "diagram_section": diagram_section,
     }
 
 
@@ -468,6 +473,44 @@ def build_source_fidelity_findings(normalized_source: dict[str, Any], notion_inf
     return findings
 
 
+def diagram_rule_findings(normalized_source: dict[str, Any], notion_info: dict[str, Any]) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    section = notion_info["diagram_section"]
+    diagram_assets = normalized_source.get("diagram_assets", [])
+    if not diagram_assets:
+        return findings
+
+    uploaded_file_keys = set(section["uploaded_file_keys"])
+    image_only_labels = set(section["image_only_labels"])
+
+    for asset in diagram_assets:
+        label_key = asset_key(asset.get("primary_label") or "")
+        raw_file_keys = {asset_key(item) for item in asset.get("raw_files", []) if str(item).strip()}
+        if asset.get("raw_available"):
+            if not raw_file_keys.intersection(uploaded_file_keys):
+                findings.append(
+                    make_finding(
+                        "diagram_raw_not_uploaded",
+                        "warn",
+                        "A draw.io raw source exists in the source attachments, but no uploaded Notion file was detected.",
+                        [str(asset.get("primary_label") or "")],
+                    )
+                )
+            continue
+
+        if label_key and label_key not in image_only_labels:
+            findings.append(
+                make_finding(
+                    "diagram_image_only_not_marked",
+                    "warn",
+                    "A diagram without editable raw source should be marked as image-only in the Notion diagram section.",
+                    [str(asset.get("primary_label") or "")],
+                )
+            )
+
+    return findings
+
+
 def build_rule_compliance_findings(normalized_source: dict[str, Any], notion_info: dict[str, Any]) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
 
@@ -510,6 +553,16 @@ def build_rule_compliance_findings(normalized_source: dict[str, Any], notion_inf
             )
         )
 
+    if normalized_source.get("diagram_assets") and not notion_info["diagram_section"]["present"]:
+        findings.append(
+            make_finding(
+                "missing_diagram_sources_section",
+                "warn",
+                f"The Notion page does not contain the `{DEFAULT_DIAGRAM_SECTION_TITLE}` toggle section.",
+            )
+        )
+
+    findings.extend(diagram_rule_findings(normalized_source, notion_info))
     return findings
 
 
@@ -524,6 +577,8 @@ def build_manual_followups(
     for finding in source_findings + rule_findings:
         if finding["code"] == "missing_source_images":
             followups.append(finding["message"])
+        if finding["code"] == "diagram_raw_not_uploaded":
+            followups.append(f"Upload editable raw diagram files for: {', '.join(finding.get('details', []))}")
 
     if normalized_source.get("image_candidates") and notion_info["images"] == 0:
         followups.append("Confirm whether source visuals should be re-added as images or retained as manual follow-up callouts.")
@@ -546,6 +601,9 @@ def build_suggested_actions(
         "non_native_table_markup": "Replace HTML table markup with native Notion table content.",
         "manual_followup_unresolved": "Review and resolve remaining manual follow-up callouts or warnings.",
         "missing_child_page_signals": "Restore or preserve child page blocks or page mentions where the source page acts as a hub.",
+        "missing_diagram_sources_section": f"Add a `{DEFAULT_DIAGRAM_SECTION_TITLE}` toggle section for editable diagram sources.",
+        "diagram_raw_not_uploaded": "Upload draw.io raw files into the Notion diagram sources section.",
+        "diagram_image_only_not_marked": "Mark diagrams without editable raw sources as image-only in the Notion diagram sources section.",
     }
     for finding in source_findings + rule_findings:
         action = finding_to_action.get(finding["code"])

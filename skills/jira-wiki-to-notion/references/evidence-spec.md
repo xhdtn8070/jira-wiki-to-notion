@@ -21,6 +21,9 @@ Every remediation run should leave behind a bundle that explains what changed, w
 - `manifest.json`
 - `screenshots/before.png`
 - `screenshots/after.png`
+- `diagrams/raw/`
+- `diagram-download-report.json`
+- `diagram-sync-report.json` when Notion upload is attempted
 
 ## Validation Outputs
 
@@ -55,6 +58,7 @@ Required top-level fields:
 Recommended support fields:
 
 - `diagram_mode`
+- `diagram_delivery_mode`
 - `sharing_audience`
 - `archive_bundle_id`
 

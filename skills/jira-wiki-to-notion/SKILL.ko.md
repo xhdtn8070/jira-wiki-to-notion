@@ -68,6 +68,7 @@ $CODEX_HOME/skill-runs/jira-wiki-to-notion/<notion-page-id>/<timestamp>/
 - Jira live 접근이 실패하면 `archived_source` 모드로 전환합니다.
 - 이미지 업로드가 실패하면 조용히 넘어가지 않고, 후속 확인이 필요하다는 사실을 남깁니다.
 - draw.io raw source를 구하지 못하면 렌더된 이미지는 유지하고, evidence bundle에는 `image-only` 상태로 기록합니다.
+- draw.io raw는 확보했지만 Notion 업로드가 실패하면, raw 파일은 bundle에 남기고 validation/manual follow-up으로 추적합니다.
 
 ## 최소 입력값
 
@@ -111,6 +112,9 @@ $CODEX_HOME/skill-runs/jira-wiki-to-notion/<notion-page-id>/<timestamp>/
   - 기본값: `required`
 - diagram mode
   - 기본값: `preserve_image_and_archive_raw`
+- diagram delivery mode
+  - 기본값: `upload_to_notion`
+  - fallback: `archive_only`
 - sharing audience
   - 기본값: `general`
 - 반복 작업이나 대량 작업을 위한 선택적 page-mapping cache
@@ -227,7 +231,8 @@ manifest 최소 필드:
 ## 시각 자료 / 다이어그램 처리 원칙
 
 - 이미 독자가 이해할 수 있는 렌더 이미지가 Notion에 있으면 우선 유지합니다.
-- Confluence attachment에서 draw.io raw source나 다른 편집 가능한 원본을 확보할 수 있으면 evidence bundle에 함께 보존합니다.
+- Confluence attachment에서 draw.io raw source나 다른 편집 가능한 원본을 확보할 수 있으면 실제 파일을 다운로드해 evidence bundle에 함께 보존합니다.
+- 브라우저 자동화가 가능하면 `Editable Diagram Sources` 토글 섹션 안에 raw 파일을 Notion에도 업로드합니다.
 - raw source 전체를 Notion 본문이나 캡션에 그대로 넣지 않습니다.
 - 텍스트나 표로 충분히 설명할 수 없는 경우에만 section 단위 screenshot fallback을 사용합니다.
 
@@ -248,6 +253,8 @@ manifest 최소 필드:
 - remediation brief: `scripts/build_remediation_brief.py`
 - validation: `scripts/validate_existing.py`
 - evidence bundle 생성: `scripts/create_evidence_bundle.py`
+- draw.io raw 다운로드: `scripts/download_diagram_sources.py`
+- Notion raw 파일 업로드: `scripts/sync_notion_diagram_sources.py`
 - case-study 렌더링: `scripts/render_case_study.py`
 - validation manifest template: `references/validation-manifest.example.json`
 

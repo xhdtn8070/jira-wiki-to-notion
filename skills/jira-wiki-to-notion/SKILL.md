@@ -56,6 +56,7 @@ This skill supports three workflows:
 - If live Jira access fails, switch to `archived_source` mode if a saved source payload exists.
 - If a screenshot upload fails, leave a visible follow-up note in the page.
 - If draw.io raw data is unavailable, keep the rendered image and record the diagram as `image-only` in the evidence bundle.
+- If raw diagram upload to Notion fails, keep the downloaded raw file in the bundle and surface the gap through validation and manual follow-up output.
 
 ## Minimal Shared Inputs
 
@@ -90,6 +91,7 @@ For `validate_existing`, the agent should also save the current Notion page fetc
 - Saved Notion page dump for validation runs, or a directory of dumps for batch validation
 - Evidence mode. Default to `required`.
 - Diagram mode. Default to `preserve_image_and_archive_raw`.
+- Diagram delivery mode. Default to `upload_to_notion`, with `archive_only` as the fallback.
 - Sharing audience. Default to `general`.
 - Optional page-mapping cache for repeated or bulk migrations
 - Validation manifest JSON for batch validation
@@ -202,7 +204,8 @@ Optional manifest fields:
 ## Visual And Diagram Rules
 
 - Keep rendered images in the Notion page when they are already useful to the reader.
-- Archive draw.io or other raw diagram payloads when they are available in Confluence attachments.
+- Download draw.io or other raw diagram payloads when they are available in Confluence attachments.
+- Upload editable raw files into an `Editable Diagram Sources` toggle section when browser automation is available.
 - Do not paste raw diagram XML into the Notion body or captions.
 - Use section-scoped screenshots only when text or a Notion table cannot adequately replace the visual.
 
@@ -220,6 +223,8 @@ Optional manifest fields:
 - Repair checklist generator: `scripts/build_remediation_brief.py`
 - Validator: `scripts/validate_existing.py`
 - Evidence bundle builder: `scripts/create_evidence_bundle.py`
+- Diagram raw downloader: `scripts/download_diagram_sources.py`
+- Notion diagram source sync: `scripts/sync_notion_diagram_sources.py`
 - Case-study renderer: `scripts/render_case_study.py`
 - Validation manifest template: `references/validation-manifest.example.json`
 - Shareable case-study templates: `case-studies/`
