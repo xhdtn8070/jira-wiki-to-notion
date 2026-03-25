@@ -1,0 +1,17 @@
+{
+  "entries": [
+    {
+      "label": "Imported project overview",
+      "source_jira_url": "https://example.atlassian.net/wiki/spaces/TEAM/pages/123456789/project-overview",
+      "target_notion_url": "<target-notion-url>",
+      "expected_operation_mode": "repair_existing",
+      "notes": "Validate provenance, table reconstruction, and link coverage."
+    },
+    {
+      "label": "Freshly created launch checklist",
+      "source_jira_url": "https://example.atlassian.net/wiki/spaces/TEAM/pages/987654321/launch-checklist",
+      "target_notion_url": "<target-notion-url>",
+      "expected_operation_mode": "create_from_source"
+    }
+  ]
+}

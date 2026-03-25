@@ -1,0 +1,858 @@
+#!/usr/bin/env python3
+"""Validate one or more Notion pages against Jira/Confluence source and current skill rules."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from build_remediation_brief import build_brief
+from fetch_confluence_tree import extract_page_id
+
+
+DEFAULT_BASE_URL = ""
+VALIDATION_BASIS = "source_plus_current_rules"
+HTML_ARTIFACT_PATTERNS = (
+    "<![cdata[",
+    "<style",
+    "font-family:",
+    "<colgroup",
+    "<thead",
+    "<tbody",
+    "&lt;style",
+    "background-color:",
+)
+SAFE_PROVENANCE_RE = re.compile(
+    r"(?:원본 위키|Source wiki):\s+\[(?:원본 보기|Open source)\]\(https?://[^)]+\)"
+)
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+PAGE_BLOCK_RE = re.compile(r"<page url=")
+MENTION_PAGE_RE = re.compile(r"<mention-page url=")
+IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
+NOTION_ID_RE = re.compile(r"([0-9a-f]{32})", re.IGNORECASE)
+MANUAL_FOLLOWUP_PATTERNS = (
+    re.compile(r"manual confirmation", re.IGNORECASE),
+    re.compile(r"manual follow-?up", re.IGNORECASE),
+    re.compile(r"manual review", re.IGNORECASE),
+    re.compile(r"수동 확인 필요"),
+    re.compile(r"수동 검토"),
+)
+ALLOWED_MANIFEST_FIELDS = {
+    "source_jira_url",
+    "target_notion_url",
+    "label",
+    "expected_operation_mode",
+    "notes",
+}
+
+
+def default_codex_home() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+
+
+def validation_root(path_value: str | None) -> Path:
+    if path_value:
+        return Path(path_value).expanduser()
+    return default_codex_home() / "skill-runs" / "jira-wiki-to-notion" / "validation"
+
+
+def now_timestamp(value: str | None) -> tuple[str, datetime]:
+    created_at = datetime.now(timezone.utc)
+    return value or created_at.strftime("%Y%m%dT%H%M%SZ"), created_at
+
+
+def notion_page_id(url: str) -> str:
+    match = NOTION_ID_RE.search(url.replace("-", ""))
+    if not match:
+        return "unknown-page"
+    return match.group(1).lower()
+
+
+def normalize_heading(value: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[\\*_`]+", "", value)).strip().lower()
+
+
+def load_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json(path: Path, payload: Any) -> None:
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def write_text(path: Path, value: str) -> None:
+    path.write_text(value.rstrip() + "\n", encoding="utf-8")
+
+
+def dedupe(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    unique: list[str] = []
+    for item in items:
+        if not item or item in seen:
+            continue
+        seen.add(item)
+        unique.append(item)
+    return unique
+
+
+def run_python_script(script_path: Path, args: list[str]) -> None:
+    subprocess.run([sys.executable, str(script_path), *args], check=True)
+
+
+def count_markdown_tables(text: str) -> int:
+    count = 0
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines) - 1:
+        first = lines[index].strip()
+        second = lines[index + 1].strip()
+        if first.startswith("|") and first.endswith("|") and re.match(r"^\|(?:\s*:?-+:?\s*\|)+\s*$", second):
+            count += 1
+            index += 2
+            while index < len(lines) and lines[index].strip().startswith("|"):
+                index += 1
+            continue
+        index += 1
+    return count
+
+
+def extract_headings(text: str) -> list[str]:
+    headings: list[str] = []
+    for line in text.splitlines():
+        match = HEADING_RE.match(line.strip())
+        if match:
+            headings.append(match.group(2).strip())
+    return headings
+
+
+def extract_links(text: str) -> set[str]:
+    return {href for _, href in LINK_RE.findall(text)}
+
+
+def manual_followup_lines(text: str) -> list[str]:
+    matches: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if any(pattern.search(stripped) for pattern in MANUAL_FOLLOWUP_PATTERNS):
+            matches.append(stripped)
+    return dedupe(matches)
+
+
+def analyze_document(text: str) -> dict[str, Any]:
+    headings = extract_headings(text)
+    links = extract_links(text)
+    html_tables = len(re.findall(r"<table(?:\s|>)", text, re.IGNORECASE))
+    markdown_tables = count_markdown_tables(text)
+    return {
+        "headings": headings,
+        "normalized_headings": {normalize_heading(value) for value in headings},
+        "links": links,
+        "page_blocks": len(PAGE_BLOCK_RE.findall(text)),
+        "mention_pages": len(MENTION_PAGE_RE.findall(text)),
+        "images": len(IMAGE_RE.findall(text)),
+        "html_tables": html_tables,
+        "markdown_tables": markdown_tables,
+        "table_blocks": html_tables + markdown_tables,
+        "safe_provenance": bool(SAFE_PROVENANCE_RE.search(text)),
+        "html_artifacts": sum(text.lower().count(pattern) for pattern in HTML_ARTIFACT_PATTERNS),
+        "manual_followup_lines": manual_followup_lines(text),
+    }
+
+
+def make_finding(code: str, severity: str, message: str, details: list[str] | None = None) -> dict[str, Any]:
+    payload = {
+        "code": code,
+        "severity": severity,
+        "message": message,
+    }
+    if details:
+        payload["details"] = details
+    return payload
+
+
+def status_from_findings(*finding_groups: list[dict[str, Any]]) -> str:
+    severities = [finding["severity"] for group in finding_groups for finding in group]
+    if "fail" in severities:
+        return "fail"
+    if "warn" in severities:
+        return "warn"
+    return "pass"
+
+
+def ensure_source_page(
+    source_mode: str,
+    source_jira_url: str,
+    source_page_json: str | None,
+    confluence_page_id: str | None,
+    base_url: str | None,
+    output_dir: Path,
+    scripts_dir: Path,
+    insecure: bool,
+) -> Path:
+    source_dest = output_dir / "source-page.json"
+    if source_page_json:
+        shutil.copy2(source_page_json, source_dest)
+        return source_dest
+
+    if source_mode != "live_jira":
+        raise SystemExit("--source-page-json is required when source_mode=archived_source")
+
+    fetch_args = ["--output", str(source_dest)]
+    if insecure:
+        fetch_args.append("--insecure")
+    if source_jira_url:
+        fetch_args.extend(["page", "--page-url", source_jira_url])
+    else:
+        if not confluence_page_id or not base_url:
+            raise SystemExit("live_jira validation requires --source-jira-url or (--confluence-page-id and --base-url)")
+        fetch_args.extend(["--base-url", base_url, "page", "--page-id", confluence_page_id])
+    run_python_script(scripts_dir / "fetch_confluence_tree.py", fetch_args)
+    return source_dest
+
+
+def ensure_normalized(
+    source_normalized_json: str | None,
+    output_dir: Path,
+    scripts_dir: Path,
+    source_page_json_path: Path,
+) -> Path:
+    normalized_dest = output_dir / "source-normalized.json"
+    if source_normalized_json:
+        shutil.copy2(source_normalized_json, normalized_dest)
+        return normalized_dest
+
+    run_python_script(
+        scripts_dir / "normalize_confluence_page.py",
+        ["--input", str(source_page_json_path), "--output", str(normalized_dest)],
+    )
+    return normalized_dest
+
+
+def ordered_missing_headings(source_sections: list[dict[str, Any]], notion_info: dict[str, Any]) -> list[str]:
+    missing: list[str] = []
+    for section in source_sections:
+        heading = str(section.get("heading") or "").strip()
+        if heading and normalize_heading(heading) not in notion_info["normalized_headings"]:
+            missing.append(heading)
+    return missing
+
+
+def heading_order_issues(source_sections: list[dict[str, Any]], notion_info: dict[str, Any]) -> list[str]:
+    source_headings = [str(section.get("heading") or "").strip() for section in source_sections]
+    source_headings = [heading for heading in source_headings if heading]
+    source_indexes: list[int] = []
+    notion_order = [normalize_heading(heading) for heading in notion_info["headings"]]
+    for heading in source_headings:
+        normalized = normalize_heading(heading)
+        if normalized in notion_info["normalized_headings"]:
+            source_indexes.append(notion_order.index(normalized))
+    if source_indexes != sorted(source_indexes):
+        return source_headings
+    return []
+
+
+def source_link_gaps(normalized_source: dict[str, Any], notion_info: dict[str, Any]) -> list[str]:
+    gaps: list[str] = []
+    for link in normalized_source.get("links", []):
+        href = link.get("href")
+        if href and link.get("kind") == "anchor" and href not in notion_info["links"]:
+            gaps.append(href)
+    return dedupe(gaps)
+
+
+def build_source_fidelity_findings(normalized_source: dict[str, Any], notion_info: dict[str, Any]) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+    missing_headings = ordered_missing_headings(normalized_source.get("sections", []), notion_info)
+    if missing_headings:
+        findings.append(
+            make_finding(
+                "missing_source_sections",
+                "fail",
+                "One or more source sections are missing from the Notion page.",
+                missing_headings,
+            )
+        )
+
+    order_issues = heading_order_issues(normalized_source.get("sections", []), notion_info)
+    if order_issues and not missing_headings:
+        findings.append(
+            make_finding(
+                "source_heading_order_changed",
+                "warn",
+                "Source section headings are present but their order differs from the source.",
+                order_issues,
+            )
+        )
+
+    link_gaps = source_link_gaps(normalized_source, notion_info)
+    if link_gaps:
+        findings.append(
+            make_finding(
+                "missing_source_links",
+                "warn",
+                "One or more meaningful source links are missing from the Notion page.",
+                link_gaps,
+            )
+        )
+
+    source_tables = len(normalized_source.get("tables", []))
+    if source_tables and notion_info["table_blocks"] == 0:
+        findings.append(
+            make_finding(
+                "missing_source_tables",
+                "fail",
+                "The source contains tables, but the Notion page has no detectable table blocks.",
+                [f"source_tables={source_tables}"],
+            )
+        )
+    elif source_tables and notion_info["table_blocks"] < source_tables:
+        findings.append(
+            make_finding(
+                "partial_table_coverage",
+                "warn",
+                "The Notion page appears to contain fewer tables than the source.",
+                [f"source_tables={source_tables}", f"target_tables={notion_info['table_blocks']}"],
+            )
+        )
+
+    image_candidates = normalized_source.get("image_candidates", [])
+    if image_candidates and notion_info["images"] == 0:
+        details = []
+        for image in image_candidates[:10]:
+            details.append(image.get("filename") or image.get("url") or "unnamed-image")
+        findings.append(
+            make_finding(
+                "missing_source_images",
+                "warn",
+                "The source contains image candidates, but the Notion page has no detectable image blocks.",
+                details,
+            )
+        )
+
+    if normalized_source.get("children") and notion_info["page_blocks"] == 0 and notion_info["mention_pages"] == 0:
+        findings.append(
+            make_finding(
+                "missing_child_page_signals",
+                "warn",
+                "The source page has child pages, but the Notion page shows no page blocks or page mentions.",
+                [f"source_children={len(normalized_source.get('children', []))}"],
+            )
+        )
+
+    return findings
+
+
+def build_rule_compliance_findings(normalized_source: dict[str, Any], notion_info: dict[str, Any]) -> list[dict[str, Any]]:
+    findings: list[dict[str, Any]] = []
+
+    if not notion_info["safe_provenance"]:
+        findings.append(
+            make_finding(
+                "missing_provenance_block",
+                "fail",
+                "The Notion page does not contain a recognizable provenance block.",
+            )
+        )
+
+    if notion_info["html_artifacts"] > 0:
+        findings.append(
+            make_finding(
+                "html_artifacts_present",
+                "warn",
+                "Imported HTML or CSS artifacts are still present in the Notion page.",
+                [f"artifact_hits={notion_info['html_artifacts']}"],
+            )
+        )
+
+    if notion_info["html_tables"] > 0:
+        findings.append(
+            make_finding(
+                "non_native_table_markup",
+                "warn",
+                "HTML table markup is still present instead of fully native Notion table content.",
+                [f"html_tables={notion_info['html_tables']}"],
+            )
+        )
+
+    for asset in normalized_source.get("diagram_assets", []):
+        if asset.get("asset_type") == "drawio" and not asset.get("raw_available"):
+            findings.append(
+                make_finding(
+                    "diagram_raw_missing",
+                    "warn",
+                    "A draw.io diagram is present without raw editable source.",
+                    [asset["primary_label"]],
+                )
+            )
+        elif asset.get("rendered_available") and not asset.get("raw_available"):
+            findings.append(
+                make_finding(
+                    "diagram_image_only",
+                    "warn",
+                    "A diagram-like visual is present only as a rendered image.",
+                    [asset["primary_label"]],
+                )
+            )
+
+    if notion_info["manual_followup_lines"]:
+        findings.append(
+            make_finding(
+                "manual_followup_unresolved",
+                "warn",
+                "The Notion page still contains visible manual follow-up markers.",
+                notion_info["manual_followup_lines"],
+            )
+        )
+
+    return findings
+
+
+def build_manual_followups(
+    normalized_source: dict[str, Any],
+    notion_info: dict[str, Any],
+    source_findings: list[dict[str, Any]],
+    rule_findings: list[dict[str, Any]],
+) -> list[str]:
+    followups = list(notion_info["manual_followup_lines"])
+
+    for finding in source_findings + rule_findings:
+        if finding["code"] in {"missing_source_images", "diagram_raw_missing", "diagram_image_only"}:
+            followups.append(finding["message"])
+
+    if normalized_source.get("image_candidates") and notion_info["images"] == 0:
+        followups.append("Confirm whether source visuals should be re-added as images or retained as manual follow-up callouts.")
+
+    return dedupe(followups)
+
+
+def build_suggested_actions(
+    normalized_source: dict[str, Any],
+    notion_text: str,
+    source_findings: list[dict[str, Any]],
+    rule_findings: list[dict[str, Any]],
+) -> list[str]:
+    brief = build_brief(normalized_source, notion_text)
+    actions = list(brief.get("checklist", []))
+
+    finding_to_action = {
+        "missing_provenance_block": "Add a provenance block with the source page URL and Confluence page ID.",
+        "html_artifacts_present": "Remove imported HTML or CSS artifacts and rebuild the affected content as native Notion blocks.",
+        "non_native_table_markup": "Replace HTML table markup with native Notion table content.",
+        "manual_followup_unresolved": "Review and resolve remaining manual follow-up callouts or warnings.",
+        "missing_child_page_signals": "Restore or preserve child page blocks or page mentions where the source page acts as a hub.",
+        "diagram_raw_missing": "Archive editable diagram source if it exists outside the current source attachments; otherwise keep an explicit image-only follow-up.",
+        "diagram_image_only": "Record image-only diagram handling explicitly and confirm whether a raw editable source exists elsewhere.",
+    }
+    for finding in source_findings + rule_findings:
+        action = finding_to_action.get(finding["code"])
+        if action:
+            actions.append(action)
+    return dedupe(actions)
+
+
+def render_validation_report(result: dict[str, Any]) -> str:
+    context = result["operation_context"]
+    lines = [
+        f"# Validation Report: {result.get('label') or result['target_notion_url']}",
+        "",
+        f"- Status: `{result['status']}`",
+        f"- Source Jira URL: {result['source_jira_url']}",
+        f"- Target Notion URL: {result['target_notion_url']}",
+        f"- Validation mode: `{context['validation_mode']}`",
+        f"- Validation basis: `{context['validation_basis']}`",
+        f"- Source mode: `{context['source_mode']}`",
+        f"- Expected operation mode: `{context['expected_operation_mode']}`",
+        "",
+        "## Source Fidelity Findings",
+    ]
+    if result["source_fidelity_findings"]:
+        for finding in result["source_fidelity_findings"]:
+            lines.append(f"- [{finding['severity']}] `{finding['code']}`: {finding['message']}")
+            for detail in finding.get("details", []):
+                lines.append(f"  - {detail}")
+    else:
+        lines.append("- No source fidelity issues were detected.")
+
+    lines.extend(["", "## Rule Compliance Findings"])
+    if result["rule_compliance_findings"]:
+        for finding in result["rule_compliance_findings"]:
+            lines.append(f"- [{finding['severity']}] `{finding['code']}`: {finding['message']}")
+            for detail in finding.get("details", []):
+                lines.append(f"  - {detail}")
+    else:
+        lines.append("- No rule compliance issues were detected.")
+
+    lines.extend(["", "## Manual Follow-Ups"])
+    if result["manual_followups"]:
+        lines.extend(f"- {item}" for item in result["manual_followups"])
+    else:
+        lines.append("- No manual follow-ups were inferred.")
+
+    lines.extend(["", "## Suggested Actions"])
+    if result["suggested_actions"]:
+        lines.extend(f"- [ ] {item}" for item in result["suggested_actions"])
+    else:
+        lines.append("- [ ] No remediation actions were suggested.")
+
+    return "\n".join(lines) + "\n"
+
+
+def render_suggestions(result: dict[str, Any]) -> str:
+    lines = [
+        f"# Remediation Suggestions: {result.get('label') or result['target_notion_url']}",
+        "",
+        f"- Current validation status: `{result['status']}`",
+        "",
+        "## Suggested Actions",
+    ]
+    if result["suggested_actions"]:
+        lines.extend(f"- [ ] {item}" for item in result["suggested_actions"])
+    else:
+        lines.append("- [ ] No remediation actions were suggested.")
+    return "\n".join(lines) + "\n"
+
+
+def build_validation_result(
+    label: str | None,
+    source_jira_url: str,
+    target_notion_url: str,
+    validation_mode: str,
+    validation_basis: str,
+    source_mode: str,
+    expected_operation_mode: str,
+    normalized_source: dict[str, Any],
+    notion_text: str,
+) -> dict[str, Any]:
+    notion_info = analyze_document(notion_text)
+    source_findings = build_source_fidelity_findings(normalized_source, notion_info)
+    rule_findings = build_rule_compliance_findings(normalized_source, notion_info)
+    manual_followups = build_manual_followups(normalized_source, notion_info, source_findings, rule_findings)
+    suggested_actions = build_suggested_actions(normalized_source, notion_text, source_findings, rule_findings)
+    status = status_from_findings(source_findings, rule_findings)
+    return {
+        "status": status,
+        "label": label,
+        "source_jira_url": source_jira_url,
+        "target_notion_url": target_notion_url,
+        "operation_context": {
+            "validation_mode": validation_mode,
+            "validation_basis": validation_basis,
+            "source_mode": source_mode,
+            "expected_operation_mode": expected_operation_mode,
+        },
+        "source_fidelity_findings": source_findings,
+        "rule_compliance_findings": rule_findings,
+        "manual_followups": manual_followups,
+        "suggested_actions": suggested_actions,
+    }
+
+
+def write_page_outputs(
+    output_dir: Path,
+    notion_text_path: Path,
+    result: dict[str, Any],
+) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(notion_text_path, output_dir / "notion-current.md")
+    write_json(output_dir / "validation-result.json", result)
+    write_text(output_dir / "validation-report.md", render_validation_report(result))
+    write_text(output_dir / "remediation-suggestions.md", render_suggestions(result))
+
+
+def page_output_dir(bundle_root_value: str | None, target_notion_url: str, timestamp: str) -> Path:
+    return validation_root(bundle_root_value) / notion_page_id(target_notion_url) / timestamp
+
+
+def batch_output_dir(bundle_root_value: str | None, timestamp: str) -> Path:
+    return validation_root(bundle_root_value) / "batch" / timestamp
+
+
+def validate_page_common(
+    *,
+    source_mode: str,
+    source_jira_url: str,
+    target_notion_url: str,
+    notion_text_path: Path,
+    source_page_json: str | None,
+    source_normalized_json: str | None,
+    confluence_page_id: str | None,
+    base_url: str | None,
+    output_dir: Path,
+    scripts_dir: Path,
+    insecure: bool,
+    label: str | None,
+    expected_operation_mode: str | None,
+    validation_mode: str,
+) -> dict[str, Any]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    source_page_path = ensure_source_page(
+        source_mode=source_mode,
+        source_jira_url=source_jira_url,
+        source_page_json=source_page_json,
+        confluence_page_id=confluence_page_id,
+        base_url=base_url,
+        output_dir=output_dir,
+        scripts_dir=scripts_dir,
+        insecure=insecure,
+    )
+    normalized_path = ensure_normalized(source_normalized_json, output_dir, scripts_dir, source_page_path)
+    normalized_source = load_json(normalized_path)
+    notion_text = load_text(notion_text_path)
+    result = build_validation_result(
+        label=label,
+        source_jira_url=source_jira_url,
+        target_notion_url=target_notion_url,
+        validation_mode=validation_mode,
+        validation_basis=VALIDATION_BASIS,
+        source_mode=source_mode,
+        expected_operation_mode=expected_operation_mode or "unknown",
+        normalized_source=normalized_source,
+        notion_text=notion_text,
+    )
+    write_page_outputs(output_dir, notion_text_path, result)
+    return result
+
+
+def render_batch_summary(summary: dict[str, Any]) -> str:
+    lines = [
+        "# Batch Validation Summary",
+        "",
+        f"- Status: `{summary['status']}`",
+        f"- Total pages: `{summary['counts']['total']}`",
+        f"- Pass: `{summary['counts']['pass']}`",
+        f"- Warn: `{summary['counts']['warn']}`",
+        f"- Fail: `{summary['counts']['fail']}`",
+        "",
+        "## Pages",
+    ]
+    for page in summary["pages"]:
+        lines.append(f"- `{page['status']}` {page['label'] or page['target_notion_url']}")
+        lines.append(f"  - Result: `{page['result_path']}`")
+    return "\n".join(lines) + "\n"
+
+
+def load_manifest_entries(path: Path) -> list[dict[str, Any]]:
+    payload = load_json(path)
+    entries = payload.get("entries") if isinstance(payload, dict) else payload
+    if not isinstance(entries, list):
+        raise SystemExit("Validation manifest must be a JSON array or an object with an 'entries' array.")
+    validated: list[dict[str, Any]] = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise SystemExit(f"Manifest entry {index} must be an object.")
+        unknown_keys = sorted(set(entry) - ALLOWED_MANIFEST_FIELDS)
+        if unknown_keys:
+            raise SystemExit(f"Manifest entry {index} has unsupported keys: {', '.join(unknown_keys)}")
+        if not entry.get("source_jira_url") or not entry.get("target_notion_url"):
+            raise SystemExit(f"Manifest entry {index} requires source_jira_url and target_notion_url.")
+        validated.append(entry)
+    return validated
+
+
+def build_batch_failure_result(entry: dict[str, Any], message: str) -> dict[str, Any]:
+    return {
+        "status": "fail",
+        "label": entry.get("label"),
+        "source_jira_url": entry["source_jira_url"],
+        "target_notion_url": entry["target_notion_url"],
+        "operation_context": {
+            "validation_mode": "batch",
+            "validation_basis": VALIDATION_BASIS,
+            "source_mode": entry.get("_source_mode", "unknown"),
+            "expected_operation_mode": entry.get("expected_operation_mode") or "unknown",
+        },
+        "source_fidelity_findings": [],
+        "rule_compliance_findings": [
+            make_finding("technical_validation_error", "fail", message),
+        ],
+        "manual_followups": ["Resolve the technical validation error and re-run validation."],
+        "suggested_actions": ["Resolve the technical validation error and re-run validation."],
+    }
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    page_parser = subparsers.add_parser("page", help="Validate a single existing Notion page.")
+    page_parser.add_argument("--source-mode", choices=("live_jira", "archived_source"), default="live_jira")
+    page_parser.add_argument("--source-jira-url", required=True)
+    page_parser.add_argument("--target-notion-url", required=True)
+    page_parser.add_argument("--notion-text", required=True)
+    page_parser.add_argument("--expected-operation-mode", choices=("repair_existing", "create_from_source"))
+    page_parser.add_argument("--source-page-json")
+    page_parser.add_argument("--source-normalized-json")
+    page_parser.add_argument("--confluence-page-id")
+    page_parser.add_argument("--base-url", default=os.getenv("JIRA_BASE_URL", DEFAULT_BASE_URL) or None)
+    page_parser.add_argument("--output-dir")
+    page_parser.add_argument("--bundle-root")
+    page_parser.add_argument("--timestamp")
+    page_parser.add_argument("--label")
+    page_parser.add_argument("--insecure", action="store_true")
+
+    batch_parser = subparsers.add_parser("batch", help="Validate multiple existing Notion pages from a JSON manifest.")
+    batch_parser.add_argument("--source-mode", choices=("live_jira", "archived_source"), default="live_jira")
+    batch_parser.add_argument("--manifest", required=True)
+    batch_parser.add_argument("--notion-dumps-dir", required=True)
+    batch_parser.add_argument("--source-page-json-dir")
+    batch_parser.add_argument("--base-url", default=os.getenv("JIRA_BASE_URL", DEFAULT_BASE_URL) or None)
+    batch_parser.add_argument("--output-dir")
+    batch_parser.add_argument("--bundle-root")
+    batch_parser.add_argument("--timestamp")
+    batch_parser.add_argument("--insecure", action="store_true")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    scripts_dir = Path(__file__).resolve().parent
+    timestamp, created_at = now_timestamp(getattr(args, "timestamp", None))
+
+    if args.command == "page":
+        output_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else page_output_dir(
+            args.bundle_root,
+            args.target_notion_url,
+            timestamp,
+        )
+        result = validate_page_common(
+            source_mode=args.source_mode,
+            source_jira_url=args.source_jira_url,
+            target_notion_url=args.target_notion_url,
+            notion_text_path=Path(args.notion_text).expanduser().resolve(),
+            source_page_json=args.source_page_json,
+            source_normalized_json=args.source_normalized_json,
+            confluence_page_id=args.confluence_page_id,
+            base_url=args.base_url,
+            output_dir=output_dir,
+            scripts_dir=scripts_dir,
+            insecure=args.insecure,
+            label=args.label,
+            expected_operation_mode=args.expected_operation_mode,
+            validation_mode="page",
+        )
+        sys.stdout.write(str(output_dir) + "\n")
+        if result["status"] == "fail":
+            sys.exit(2)
+        return
+
+    output_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else batch_output_dir(args.bundle_root, timestamp)
+    pages_dir = output_dir / "pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    entries = load_manifest_entries(Path(args.manifest).expanduser().resolve())
+    notion_dumps_dir = Path(args.notion_dumps_dir).expanduser().resolve()
+    source_json_dir = Path(args.source_page_json_dir).expanduser().resolve() if args.source_page_json_dir else None
+
+    page_summaries: list[dict[str, Any]] = []
+    counts = {"pass": 0, "warn": 0, "fail": 0}
+    for entry in entries:
+        entry = {**entry, "_source_mode": args.source_mode}
+        page_id = notion_page_id(entry["target_notion_url"])
+        page_dir = pages_dir / page_id
+        notion_text_path = notion_dumps_dir / f"{page_id}.md"
+        source_page_json = None
+        if args.source_mode == "archived_source":
+            if source_json_dir is None:
+                result = build_batch_failure_result(entry, "--source-page-json-dir is required for archived_source batch validation.")
+                page_dir.mkdir(parents=True, exist_ok=True)
+                write_json(page_dir / "validation-result.json", result)
+                write_text(page_dir / "validation-report.md", render_validation_report(result))
+                write_text(page_dir / "remediation-suggestions.md", render_suggestions(result))
+                page_summaries.append(
+                    {
+                        "label": entry.get("label"),
+                        "target_notion_url": entry["target_notion_url"],
+                        "status": result["status"],
+                        "result_path": str((page_dir / "validation-result.json").relative_to(output_dir)),
+                    }
+                )
+                counts[result["status"]] += 1
+                continue
+            source_page_id = extract_page_id(entry["source_jira_url"])
+            source_page_json = str(source_json_dir / f"{source_page_id}.json")
+
+        if not notion_text_path.exists():
+            result = build_batch_failure_result(entry, f"Missing notion dump: {notion_text_path}")
+            page_dir.mkdir(parents=True, exist_ok=True)
+            write_json(page_dir / "validation-result.json", result)
+            write_text(page_dir / "validation-report.md", render_validation_report(result))
+            write_text(page_dir / "remediation-suggestions.md", render_suggestions(result))
+            page_summaries.append(
+                {
+                    "label": entry.get("label"),
+                    "target_notion_url": entry["target_notion_url"],
+                    "status": result["status"],
+                    "result_path": str((page_dir / "validation-result.json").relative_to(output_dir)),
+                }
+            )
+            counts[result["status"]] += 1
+            continue
+
+        try:
+            result = validate_page_common(
+                source_mode=args.source_mode,
+                source_jira_url=entry["source_jira_url"],
+                target_notion_url=entry["target_notion_url"],
+                notion_text_path=notion_text_path,
+                source_page_json=source_page_json,
+                source_normalized_json=None,
+                confluence_page_id=None,
+                base_url=args.base_url,
+                output_dir=page_dir,
+                scripts_dir=scripts_dir,
+                insecure=args.insecure,
+                label=entry.get("label"),
+                expected_operation_mode=entry.get("expected_operation_mode"),
+                validation_mode="batch",
+            )
+        except Exception as exc:  # pragma: no cover - defensive batch isolation
+            result = build_batch_failure_result(entry, f"Validation error: {exc}")
+            page_dir.mkdir(parents=True, exist_ok=True)
+            write_json(page_dir / "validation-result.json", result)
+            write_text(page_dir / "validation-report.md", render_validation_report(result))
+            write_text(page_dir / "remediation-suggestions.md", render_suggestions(result))
+
+        counts[result["status"]] += 1
+        page_summaries.append(
+            {
+                "label": entry.get("label"),
+                "target_notion_url": entry["target_notion_url"],
+                "status": result["status"],
+                "result_path": str((page_dir / "validation-result.json").relative_to(output_dir)),
+            }
+        )
+
+    batch_status = "fail" if counts["fail"] else "warn" if counts["warn"] else "pass"
+    summary = {
+        "status": batch_status,
+        "created_at": created_at.isoformat(),
+        "validation_basis": VALIDATION_BASIS,
+        "counts": {
+            "total": len(entries),
+            **counts,
+        },
+        "pages": page_summaries,
+    }
+    write_json(output_dir / "batch-validation-summary.json", summary)
+    write_text(output_dir / "batch-validation-summary.md", render_batch_summary(summary))
+    sys.stdout.write(str(output_dir) + "\n")
+    if batch_status == "fail":
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

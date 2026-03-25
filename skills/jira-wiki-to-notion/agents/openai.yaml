@@ -1,0 +1,12 @@
+interface:
+  display_name: "Jira Wiki To Notion"
+  short_description: "Repair, create, or validate Notion docs from Jira wiki"
+  default_prompt: "Use $jira-wiki-to-notion to repair an existing Notion page, create a new Notion page, or validate an existing page against its Jira/Confluence wiki source."
+
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "notion"
+      description: "Notion MCP server"
+      transport: "streamable_http"
+      url: "https://mcp.notion.com/mcp"
