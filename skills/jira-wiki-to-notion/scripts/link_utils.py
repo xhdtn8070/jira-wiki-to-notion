@@ -11,6 +11,7 @@ import urllib.parse
 LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 RAW_URL_RE = re.compile(r"(?<![\w@])(https?://[^\s<>\"']+)")
 SHORTCODE_SEGMENT_RE = re.compile(r"/:([a-z0-9_+-]+):/", re.IGNORECASE)
+BROKEN_X_SEGMENT_RE = re.compile(r"/(?:%E2%9D%8C|❌)/", re.IGNORECASE)
 TRAILING_URL_PUNCTUATION = ".,;:!?)]}>"
 
 
@@ -25,7 +26,17 @@ def sanitize_extracted_url(url: str) -> str:
 
 def notion_safe_url(url: str) -> str:
     """Encode emoji-shortcode path segments that Notion rewrites incorrectly."""
-    return SHORTCODE_SEGMENT_RE.sub(lambda match: f"/%3A{match.group(1)}%3A/", url.strip())
+    value = url.strip()
+    # Repair already-corrupted SharePoint-style x-segments before applying safe encoding.
+    value = BROKEN_X_SEGMENT_RE.sub("/%3Ax%3A/", value)
+    return SHORTCODE_SEGMENT_RE.sub(lambda match: f"/%3A{match.group(1)}%3A/", value)
+
+
+def has_corrupted_shortcode_segment(url: str) -> bool:
+    value = sanitize_extracted_url(url)
+    if not value:
+        return False
+    return bool(BROKEN_X_SEGMENT_RE.search(value))
 
 
 def canonicalize_url(url: str) -> str:

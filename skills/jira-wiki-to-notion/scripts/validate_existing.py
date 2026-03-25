@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from build_remediation_brief import build_brief
 from diagram_utils import DEFAULT_DIAGRAM_SECTION_TITLE, asset_key, extract_diagram_section
 from fetch_confluence_tree import extract_page_id
-from link_utils import canonicalize_url, extract_document_links
+from link_utils import canonicalize_url, extract_document_links, has_corrupted_shortcode_segment
 
 
 DEFAULT_BASE_URL = ""
@@ -173,6 +173,7 @@ def manual_followup_lines(text: str) -> list[str]:
 def analyze_document(text: str) -> dict[str, Any]:
     headings = extract_headings(text)
     links = extract_document_links(text)
+    corrupted_shortcode_links = [value for value in sorted(links) if has_corrupted_shortcode_segment(value)]
     diagram_section = extract_diagram_section(text, DEFAULT_DIAGRAM_SECTION_TITLE)
     html_tables = len(re.findall(r"<table(?:\s|>)", text, re.IGNORECASE))
     markdown_tables = count_markdown_tables(text)
@@ -185,6 +186,7 @@ def analyze_document(text: str) -> dict[str, Any]:
         "database_backed_headings": extract_database_backed_headings(text),
         "links": links,
         "canonical_links": {canonicalize_url(value) for value in links},
+        "corrupted_shortcode_links": corrupted_shortcode_links,
         "page_blocks": len(PAGE_BLOCK_RE.findall(text)),
         "mention_pages": len(MENTION_PAGE_RE.findall(text)),
         "images": len(IMAGE_RE.findall(text)),
@@ -553,6 +555,16 @@ def build_rule_compliance_findings(normalized_source: dict[str, Any], notion_inf
             )
         )
 
+    if notion_info["corrupted_shortcode_links"]:
+        findings.append(
+            make_finding(
+                "corrupted_shortcode_links_present",
+                "warn",
+                "One or more external links contain corrupted shortcode path segments such as `❌` instead of the original SharePoint-style segment.",
+                notion_info["corrupted_shortcode_links"],
+            )
+        )
+
     if normalized_source.get("diagram_assets") and not notion_info["diagram_section"]["present"]:
         findings.append(
             make_finding(
@@ -600,6 +612,7 @@ def build_suggested_actions(
         "html_artifacts_present": "Remove imported HTML or CSS artifacts and rebuild the affected content as native Notion blocks.",
         "non_native_table_markup": "Replace HTML table markup with native Notion table content.",
         "manual_followup_unresolved": "Review and resolve remaining manual follow-up callouts or warnings.",
+        "corrupted_shortcode_links_present": "Replace corrupted external shortcode paths like `❌` with a Notion-safe encoded form such as `%3Ax%3A` while preserving the source destination.",
         "missing_child_page_signals": "Restore or preserve child page blocks or page mentions where the source page acts as a hub.",
         "missing_diagram_sources_section": f"Add a `{DEFAULT_DIAGRAM_SECTION_TITLE}` toggle section for editable diagram sources.",
         "diagram_raw_not_uploaded": "Upload draw.io raw files into the Notion diagram sources section.",
