@@ -9,6 +9,8 @@ description: Read authenticated Jira/Confluence wiki pages and use them to repai
 
 Use this skill to turn a Jira/Confluence wiki page into a clean Notion document, either by repairing an existing Notion page or by creating a new page from the source.
 
+The default operating model is subtree-first, not page-first. If the source page has descendants and the target Notion page is a hub/root for that material, recurse through the full descendant tree unless the user explicitly asks for page-only handling.
+
 Prefer text-first reconstruction through Confluence REST and Notion MCP. Use screenshots only for visuals that cannot be recreated cleanly in Notion. Archive the source payload during the run so the same remediation or creation can be explained and replayed later, even after the source system is unavailable.
 
 This skill supports three workflows:
@@ -28,6 +30,7 @@ This skill supports three workflows:
 - Link recovery and preservation
 - Exact external URL preservation. If Notion rewrites shortcode-like path segments such as `/:x:/`, encode the colons as `%3A` so the destination stays correct.
 - Child page and mention preservation
+- Descendant traversal and batch expansion when the source page is a subtree root
 - Provenance insertion
 - Visual fallback for diagrams or screenshots that cannot be recreated cleanly
 - Evidence bundle generation for every run
@@ -73,6 +76,8 @@ The meaning of `target_notion_url` depends on the operation mode:
 - `repair_existing`: the existing Notion page to repair
 - `create_from_source`: the Notion parent page or database/data source where the new page should be created
 
+If the source page has descendants, interpret `target_notion_url` as the root of the corresponding Notion subtree by default. Only stay on the current page when the user explicitly requests page-only mode.
+
 The skill should derive the Confluence `pageId` from `source_jira_url`, inspect or create the target Notion page from `target_notion_url`, and only ask for extra inputs when the user wants advanced control.
 
 For `validate_existing`, the agent should also save the current Notion page fetch to a local text file before running the validator script.
@@ -83,6 +88,9 @@ For `validate_existing`, the agent should also save the current Notion page fetc
   - `repair_existing`
   - `create_from_source`
 - `validate_existing`
+- `scope_mode`
+  - `subtree`: default. Recurse through the full descendant tree.
+  - `page_only`: only process the current source page.
 - `source_mode`
   - `live_jira`: fetch Confluence directly through REST
   - `archived_source`: reuse a saved `source-page.json`
@@ -100,18 +108,31 @@ For `validate_existing`, the agent should also save the current Notion page fetc
 
 1. Start from `source_jira_url`, `target_notion_url`, and `operation_mode`.
 2. Derive the Confluence `pageId` from the source URL or reuse a cached mapping if one already exists.
-3. If the mode is `repair_existing`, capture the current Notion page to local `notion-before.md` and a before screenshot.
-4. If the mode is `create_from_source`, fetch the destination Notion location and determine whether it is a parent page or a database/data source target.
-5. Fetch the Confluence source with `scripts/fetch_confluence_tree.py` or reuse an archived `source-page.json`.
-6. Normalize the source with `scripts/normalize_confluence_page.py`.
-7. Build the repair or creation checklist with `scripts/build_remediation_brief.py`.
-8. If the mode is `repair_existing`, update the Notion page in place, preserving child pages, mentions, and meaningful links.
-9. If the mode is `create_from_source`, create a new Notion page under the target location, using the source page title by default unless the user overrides it.
-10. If the mode is `validate_existing`, fetch the current Notion page into a local text dump and run `scripts/validate_existing.py` in `page` or `batch` mode.
-11. Capture the resulting page to local `notion-after.md` and an after screenshot for repair/create flows.
-12. Build the evidence bundle with `scripts/create_evidence_bundle.py` for repair/create flows.
-13. Optionally turn the bundle into a shareable case-study draft with `scripts/render_case_study.py`.
-14. For validation flows, produce `validation-report.md`, `validation-result.json`, and `remediation-suggestions.md` without modifying the page.
+3. Inspect whether the source page has descendants. If it does, default to `scope_mode=subtree`; only use `page_only` when the user explicitly narrows the scope.
+4. If the mode is `repair_existing`, capture the current Notion root page to local `notion-before.md` and a before screenshot.
+5. If the mode is `create_from_source`, fetch the destination Notion location and determine whether it is a parent page or a database/data source target.
+6. Fetch the Confluence source with `scripts/fetch_confluence_tree.py page` for page-only runs, or `scripts/fetch_confluence_tree.py tree` for subtree runs.
+7. For subtree runs, collect or refresh a target Notion descendant index rooted at `target_notion_url`, then build a recursive manifest with `scripts/build_subtree_manifest.py`.
+8. Normalize the source with `scripts/normalize_confluence_page.py`.
+9. Build the repair or creation checklist with `scripts/build_remediation_brief.py`.
+10. If the mode is `repair_existing`, update the Notion page or matched subtree pages in place, preserving child pages, mentions, and meaningful links.
+11. If the mode is `create_from_source`, create the new Notion page or subtree under the target location, using the source titles by default unless the user overrides them.
+12. If the mode is `validate_existing`, fetch the current Notion page or subtree into local dumps and run `scripts/validate_existing.py` in `page` or `batch` mode.
+13. Capture the resulting page or repaired subtree pages to local `notion-after.md` and after screenshots for repair/create flows.
+14. Build the evidence bundle with `scripts/create_evidence_bundle.py` for repair/create flows.
+15. Optionally turn the bundle into a shareable case-study draft with `scripts/render_case_study.py`.
+16. For validation flows, produce `validation-report.md`, `validation-result.json`, and `remediation-suggestions.md` without modifying the page.
+
+## Default Scope Rules
+
+- If the source page has descendants, assume the user wants the full subtree.
+- If the target Notion page is acting as a root or hub, match and process all reachable descendants under that root.
+- Use page-only handling only when the user explicitly narrows scope to a single page.
+- In subtree runs, the default operator path is:
+  - fetch source tree
+  - collect target descendant index
+  - build a recursive batch manifest
+  - run repair/create/validate across that manifest
 
 ## Operation Modes
 
@@ -120,18 +141,20 @@ For `validate_existing`, the agent should also save the current Notion page fetc
 - Use when a Notion page already exists and needs source-of-truth correction.
 - Typical input shape:
   - `JIRA_PAT`
-  - source Jira page URL
-  - existing Notion page URL
+  - source Jira page URL or subtree root URL
+  - existing Notion page URL or subtree root URL
 - Preserve the existing page identity and repair the body in place.
+- If the source page has descendants, repair the full subtree by default.
 
 ### `create_from_source`
 
 - Use when no acceptable Notion page exists yet and a fresh page should be created from the Jira/Confluence source.
 - Typical input shape:
   - `JIRA_PAT`
-  - source Jira page URL
+  - source Jira page URL or subtree root URL
   - target Notion parent page or database/data source URL
 - Create a new page under the target location and then validate it against the source.
+- If the source page has descendants, create the descendant subtree by default unless the user explicitly asks for page-only creation.
 - After a successful creation run, optionally append the new source-to-target pair to a private page-mapping cache outside the public core.
 
 ### `validate_existing`
@@ -141,12 +164,17 @@ For `validate_existing`, the agent should also save the current Notion page fetc
   - `JIRA_PAT`
   - source Jira page URL
   - target Notion page URL
+- Default input shape for a subtree:
+  - `JIRA_PAT`
+  - source Jira root URL
+  - target Notion root URL
 - Typical input shape for a batch:
   - `JIRA_PAT`
   - validation manifest JSON
   - directory of saved Notion page dumps named as `<notion-page-id>.md`
 - Keep this workflow read-only.
 - Produce validation results and remediation suggestions, but do not modify Notion directly.
+- When the source page has descendants, prefer a recursive batch generated from the source root and target root instead of validating only the current page.
 
 ## Mapping Policy
 
@@ -227,4 +255,6 @@ Optional manifest fields:
 - Notion diagram source sync: `scripts/sync_notion_diagram_sources.py`
 - Case-study renderer: `scripts/render_case_study.py`
 - Validation manifest template: `references/validation-manifest.example.json`
+- Subtree target index template: `references/subtree-target-index.example.json`
+- Recursive manifest builder: `scripts/build_subtree_manifest.py`
 - Shareable case-study templates: `case-studies/`

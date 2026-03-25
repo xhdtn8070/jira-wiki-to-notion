@@ -9,6 +9,9 @@ Use it when:
 - bulk expansion work needs a stable recorded mapping
 - a `create_from_source` run created a new Notion page and the pair should now be remembered
 
+For a first recursive run, prefer a subtree target index plus `scripts/build_subtree_manifest.py`.
+Use page-mapping after the project already has stable source-to-target pairs or when you need a long-lived private cache.
+
 Do not require it when the operator already has:
 
 - a source Jira/Confluence page URL

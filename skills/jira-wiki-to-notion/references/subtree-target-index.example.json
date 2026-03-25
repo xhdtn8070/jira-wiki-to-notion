@@ -1,0 +1,19 @@
+{
+  "entries": [
+    {
+      "title": "Sample Root Page",
+      "source_page_id": "123456789",
+      "target_notion_url": "https://www.notion.so/example/root-page",
+      "notes": "Root page for the subtree repair run."
+    },
+    {
+      "title": "Sample Child Page",
+      "source_page_id": "123456790",
+      "target_notion_url": "https://www.notion.so/example/child-page"
+    },
+    {
+      "title": "Sample Grandchild Page",
+      "target_notion_url": "https://www.notion.so/example/grandchild-page"
+    }
+  ]
+}

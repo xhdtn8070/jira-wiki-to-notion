@@ -7,6 +7,10 @@
 
 이 스킬은 Jira/Confluence 원문을 기준으로 Notion 문서를 정리하는 용도입니다.
 
+기본 동작은 페이지 1개 기준이 아니라 subtree 기준입니다.  
+즉 source 페이지에 자식/하위 페이지가 있으면, 대응되는 Notion root 아래의 모든 descendant까지 같이 처리하는 것이 기본값입니다.  
+사용자가 명시적으로 요청한 경우에만 page-only로 좁혀야 합니다.
+
 세 가지 방식으로 사용할 수 있습니다.
 
 - `repair_existing`
@@ -32,6 +36,7 @@
 - 깨진 링크 복구 및 중요한 링크 유지
 - 외부 URL은 원문 목적지를 유지한다. 단, Notion이 `/:x:/` 같은 shortcode 경로를 이모지로 바꾸는 경우에는 `/%3Ax%3A/` 형태로 안전 인코딩한다.
 - child page, page mention 등 기존 구조 보존
+- source root 아래 descendant 전체를 따라가는 batch 확장
 - 원문 출처(provenance) 추가
 - 다이어그램, 이미지, 스크린샷 등 시각 자료 보강
 - 실행 결과를 evidence bundle로 저장
@@ -87,6 +92,9 @@ $CODEX_HOME/skill-runs/jira-wiki-to-notion/<notion-page-id>/<timestamp>/
 - `create_from_source`
   - 새 페이지를 생성할 parent page 또는 database/data source URL
 
+source 페이지에 descendant가 있으면 `target_notion_url` 은 대응되는 Notion subtree root로 해석하는 것이 기본값입니다.  
+현재 페이지만 처리하려면 사용자가 명시적으로 page-only를 요청해야 합니다.
+
 즉 스킬은 아래를 자동으로 해야 합니다.
 
 - source URL에서 Confluence `pageId`를 추출한다.
@@ -101,6 +109,11 @@ $CODEX_HOME/skill-runs/jira-wiki-to-notion/<notion-page-id>/<timestamp>/
   - `repair_existing`
   - `create_from_source`
   - `validate_existing`
+- `scope_mode`
+  - `subtree`
+    - 기본값. 전체 descendant를 재귀적으로 처리
+  - `page_only`
+    - 사용자가 명시적으로 현재 페이지만 요청한 경우
 - `source_mode`
   - `live_jira`
   - `archived_source`
@@ -124,18 +137,31 @@ $CODEX_HOME/skill-runs/jira-wiki-to-notion/<notion-page-id>/<timestamp>/
 
 1. `source_jira_url`, `target_notion_url`, `operation_mode`에서 시작합니다.
 2. source URL에서 Confluence `pageId`를 추출하거나, 이미 있다면 cached mapping을 재사용합니다.
-3. `repair_existing` 모드라면 현재 Notion 페이지를 `notion-before.md` 와 before screenshot으로 저장합니다.
-4. `create_from_source` 모드라면 대상 Notion 위치를 읽고, parent page인지 database/data source인지 확정합니다.
-5. `scripts/fetch_confluence_tree.py` 또는 기존 `source-page.json` 을 사용해 원문을 확보합니다.
-6. `scripts/normalize_confluence_page.py` 로 원문을 정규화합니다.
-7. `scripts/build_remediation_brief.py` 로 수정 또는 생성 체크리스트를 만듭니다.
-8. `repair_existing` 모드라면 기존 Notion 페이지를 인플레이스로 수정합니다.
-9. `create_from_source` 모드라면 대상 위치 아래 새 Notion 페이지를 생성하고, 기본 제목은 source 제목을 사용합니다.
-10. `validate_existing` 모드라면 현재 Notion 페이지를 local dump로 저장하고 `scripts/validate_existing.py` 를 `page` 또는 `batch` 모드로 실행합니다.
-11. repair/create 결과 페이지는 `notion-after.md` 와 after screenshot으로 저장합니다.
-12. `scripts/create_evidence_bundle.py` 로 evidence bundle을 생성합니다.
-13. 필요하면 `scripts/render_case_study.py` 로 공유용 사례 문서를 만듭니다.
-14. validation 흐름에서는 `validation-report.md`, `validation-result.json`, `remediation-suggestions.md` 만 남기고 페이지는 수정하지 않습니다.
+3. source 페이지에 descendant가 있는지 먼저 확인합니다. 있으면 기본값은 `scope_mode=subtree` 입니다.
+4. `repair_existing` 모드라면 현재 Notion root 페이지를 `notion-before.md` 와 before screenshot으로 저장합니다.
+5. `create_from_source` 모드라면 대상 Notion 위치를 읽고, parent page인지 database/data source인지 확정합니다.
+6. page-only 실행은 `scripts/fetch_confluence_tree.py page`, subtree 실행은 `scripts/fetch_confluence_tree.py tree` 로 source를 확보합니다.
+7. subtree 실행이라면 `target_notion_url` 아래 descendant를 수집하고, `scripts/build_subtree_manifest.py` 로 recursive batch manifest를 만듭니다.
+8. `scripts/normalize_confluence_page.py` 로 원문을 정규화합니다.
+9. `scripts/build_remediation_brief.py` 로 수정 또는 생성 체크리스트를 만듭니다.
+10. `repair_existing` 모드라면 기존 Notion 페이지 또는 subtree를 인플레이스로 수정합니다.
+11. `create_from_source` 모드라면 대상 위치 아래 새 Notion 페이지 또는 subtree를 생성하고, 기본 제목은 source 제목을 사용합니다.
+12. `validate_existing` 모드라면 현재 Notion 페이지 또는 subtree를 local dump로 저장하고 `scripts/validate_existing.py` 를 `page` 또는 `batch` 모드로 실행합니다.
+13. repair/create 결과는 `notion-after.md` 와 after screenshot으로 저장합니다.
+14. `scripts/create_evidence_bundle.py` 로 evidence bundle을 생성합니다.
+15. 필요하면 `scripts/render_case_study.py` 로 공유용 사례 문서를 만듭니다.
+16. validation 흐름에서는 `validation-report.md`, `validation-result.json`, `remediation-suggestions.md` 만 남기고 페이지는 수정하지 않습니다.
+
+## 기본 범위 규칙
+
+- source 페이지에 descendant가 있으면 전체 subtree가 기본 범위입니다.
+- target Notion 페이지가 허브/root 역할이면 그 아래의 descendant 전체를 매칭하고 처리합니다.
+- 사용자가 명시적으로 “이 페이지만”이라고 한 경우에만 page-only로 좁힙니다.
+- subtree 실행의 기본 순서는 아래입니다.
+  - source tree fetch
+  - target descendant index 수집
+  - recursive batch manifest 생성
+  - repair/create/validate batch 실행
 
 ## operation mode
 
@@ -145,9 +171,10 @@ $CODEX_HOME/skill-runs/jira-wiki-to-notion/<notion-page-id>/<timestamp>/
 
 - 대표 입력 형태
   - `JIRA_PAT`
-  - 원본 Jira 페이지 URL
-  - 기존 Notion 페이지 URL
+  - 원본 Jira 페이지 URL 또는 subtree root URL
+  - 기존 Notion 페이지 URL 또는 subtree root URL
 - 기존 페이지의 identity는 유지하고 본문을 수정합니다.
+- source 페이지에 descendant가 있으면 기본적으로 전체 subtree를 수정합니다.
 
 ### `create_from_source`
 
@@ -155,9 +182,10 @@ $CODEX_HOME/skill-runs/jira-wiki-to-notion/<notion-page-id>/<timestamp>/
 
 - 대표 입력 형태
   - `JIRA_PAT`
-  - 원본 Jira 페이지 URL
+  - 원본 Jira 페이지 URL 또는 subtree root URL
   - 새 페이지를 만들 Notion parent page 또는 database/data source URL
 - 대상 위치 아래 새 페이지를 만든 뒤 source 기준으로 검증합니다.
+- source 페이지에 descendant가 있으면, 사용자가 명시적으로 좁히지 않는 한 subtree 전체를 생성합니다.
 - 생성이 끝난 뒤에는 필요하면 새 매핑을 공개 코어 밖의 private cache에 기록할 수 있습니다.
 
 ### `validate_existing`
@@ -168,12 +196,17 @@ $CODEX_HOME/skill-runs/jira-wiki-to-notion/<notion-page-id>/<timestamp>/
   - `JIRA_PAT`
   - 원본 Jira 페이지 URL
   - 대상 Notion 페이지 URL
+- 기본 subtree 입력 형태
+  - `JIRA_PAT`
+  - 원본 Jira root URL
+  - 대상 Notion root URL
 - batch 입력 형태
   - `JIRA_PAT`
   - validation manifest JSON
   - `<notion-page-id>.md` 규칙으로 저장된 Notion dump directory
 - 이 모드는 읽기 전용입니다.
 - 페이지를 수정하지 않고 validation result와 remediation suggestion만 만듭니다.
+- source 페이지에 descendant가 있으면, 현재 페이지 1개가 아니라 recursive batch를 기본으로 봅니다.
 
 ## page-mapping 정책
 
@@ -255,8 +288,10 @@ manifest 최소 필드:
 - evidence bundle 생성: `scripts/create_evidence_bundle.py`
 - draw.io raw 다운로드: `scripts/download_diagram_sources.py`
 - Notion raw 파일 업로드: `scripts/sync_notion_diagram_sources.py`
+- recursive manifest 생성: `scripts/build_subtree_manifest.py`
 - case-study 렌더링: `scripts/render_case_study.py`
 - validation manifest template: `references/validation-manifest.example.json`
+- subtree target index template: `references/subtree-target-index.example.json`
 
 ## 사례집
 

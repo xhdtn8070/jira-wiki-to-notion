@@ -38,6 +38,12 @@ Batch validation should also produce:
 - `batch-validation-summary.md`
 - `batch-validation-summary.json`
 
+For subtree-first runs, the batch manifest should normally be generated from:
+
+- a Confluence source tree JSON from `fetch_confluence_tree.py tree`
+- a target Notion descendant index
+- `scripts/build_subtree_manifest.py`
+
 ## `manifest.json`
 
 Required top-level fields:
