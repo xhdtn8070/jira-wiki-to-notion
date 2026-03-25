@@ -23,15 +23,40 @@ Public Codex skill for turning Jira/Confluence wiki pages into clean Notion docu
 
 ## Install In Codex
 
-From a GitHub repo/path, install with the skill installer:
+Use the Git-based installer path by default:
 
 ```bash
 python ~/.codex/skills/.system/skill-installer/scripts/install-skill-from-github.py \
-  --repo <owner>/<repo> \
-  --path skills/jira-wiki-to-notion
+  --repo xhdtn8070/jira-wiki-to-notion \
+  --path skills/jira-wiki-to-notion \
+  --method git
 ```
 
 After installing, restart Codex to pick up the new skill.
+
+Fork or GUI clients such as Fork do not break this flow. As long as the public GitHub repository contains `README.md` at the root and `skills/jira-wiki-to-notion/` in the repo, the installer can use it.
+
+Alternative install command:
+
+```bash
+python ~/.codex/skills/.system/skill-installer/scripts/install-skill-from-github.py \
+  --url https://github.com/xhdtn8070/jira-wiki-to-notion/tree/main/skills/jira-wiki-to-notion \
+  --method git
+```
+
+## Troubleshooting
+
+- If you see `CERTIFICATE_VERIFY_FAILED`, use `--method git`.
+- Public repo installs do not require `GITHUB_TOKEN` or `GH_TOKEN`.
+- Restart Codex after installation so the new skill is discovered.
+- If the installer still fails, use the manual fallback below.
+
+## Manual Fallback
+
+```bash
+git clone https://github.com/xhdtn8070/jira-wiki-to-notion.git
+cp -R jira-wiki-to-notion/skills/jira-wiki-to-notion "${CODEX_HOME:-$HOME/.codex}/skills/"
+```
 
 ## Repository Layout
 

@@ -11,6 +11,17 @@ Use this skill to turn a Jira/Confluence wiki page into a clean Notion document,
 
 Prefer text-first reconstruction through Confluence REST and Notion MCP. Use screenshots only for visuals that cannot be recreated cleanly in Notion. Archive the source payload during the run so the same remediation or creation can be explained and replayed later, even after the source system is unavailable.
 
+For public installs, prefer the Git-based installer path:
+
+```bash
+python ~/.codex/skills/.system/skill-installer/scripts/install-skill-from-github.py \
+  --repo xhdtn8070/jira-wiki-to-notion \
+  --path skills/jira-wiki-to-notion \
+  --method git
+```
+
+If a user sees `CERTIFICATE_VERIFY_FAILED` with the default download path, they should retry with `--method git`. Fork or other Git GUI clients do not affect installation as long as the public repository layout remains valid.
+
 This skill supports three workflows:
 
 - `repair_existing`: repair an already-created Notion page in place
@@ -92,6 +103,12 @@ For `validate_existing`, the agent should also save the current Notion page fetc
 - Sharing audience. Default to `general`.
 - Optional page-mapping cache for repeated or bulk migrations
 - Validation manifest JSON for batch validation
+
+## Public Install Notes
+
+- Public repository installs do not require `GITHUB_TOKEN` or `GH_TOKEN`.
+- Restart Codex after installation so the skill is loaded.
+- If the installer still fails, clone the public repository manually and copy `skills/jira-wiki-to-notion` into `$CODEX_HOME/skills/`.
 
 ## Standard Run
 

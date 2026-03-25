@@ -7,6 +7,17 @@
 
 이 스킬은 Jira/Confluence 원문을 기준으로 Notion 문서를 정리하는 용도입니다.
 
+공개 배포본 설치는 기본적으로 Git 기반 installer 경로를 권장합니다.
+
+```bash
+python ~/.codex/skills/.system/skill-installer/scripts/install-skill-from-github.py \
+  --repo xhdtn8070/jira-wiki-to-notion \
+  --path skills/jira-wiki-to-notion \
+  --method git
+```
+
+기본 download 경로에서 `CERTIFICATE_VERIFY_FAILED` 가 뜨면 `--method git` 으로 다시 설치하면 됩니다. Fork 같은 Git GUI로 push한 저장소여도, 공개 repo 구조만 맞으면 설치에는 문제가 없습니다.
+
 세 가지 방식으로 사용할 수 있습니다.
 
 - `repair_existing`
@@ -114,6 +125,12 @@ $CODEX_HOME/skill-runs/jira-wiki-to-notion/<notion-page-id>/<timestamp>/
   - 기본값: `general`
 - 반복 작업이나 대량 작업을 위한 선택적 page-mapping cache
 - batch validation용 JSON manifest
+
+## 공개 설치 메모
+
+- public repo 설치에는 `GITHUB_TOKEN`, `GH_TOKEN` 이 필요하지 않습니다.
+- 설치 후에는 Codex를 재시작해야 스킬이 인식됩니다.
+- installer가 계속 실패하면 public repo를 `git clone` 한 뒤 `skills/jira-wiki-to-notion` 폴더를 `$CODEX_HOME/skills/` 아래로 복사하면 됩니다.
 
 ## 표준 실행 흐름
 
