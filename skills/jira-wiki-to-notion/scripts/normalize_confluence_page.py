@@ -398,6 +398,15 @@ def load_input(path: str) -> dict[str, Any]:
         return json.load(handle)
 
 
+def select_body_value(page: dict[str, Any]) -> tuple[str, str]:
+    body = page.get("body") or {}
+    for key in ("storage", "styled_view", "export_view", "view"):
+        value = (((body.get(key) or {}).get("value")) or "").strip()
+        if value:
+            return key, value
+    return "", ""
+
+
 def basename_for_label(label: str) -> str:
     if not label:
         return ""
@@ -514,14 +523,18 @@ def main() -> None:
     args = parse_args()
     payload = load_input(args.input)
     page = payload.get("page") or {}
-    body = (((page.get("body") or {}).get("storage") or {}).get("value") or "").strip()
+    body_representation, body = select_body_value(page)
     if not body:
-        raise SystemExit("Input JSON does not contain page.body.storage.value")
+        raise SystemExit("Input JSON does not contain any usable page body value (storage/styled_view/export_view/view).")
 
     normalized = parse_storage_body(body)
     normalized["title"] = page.get("title")
+    normalized["body_representation"] = body_representation or "unknown"
     normalized["source_page_id"] = page.get("id")
     normalized["base_url"] = payload.get("base_url")
+    normalized["source_page_url"] = (
+        f"{str(payload.get('base_url') or '').rstrip('/')}{str((page.get('_links') or {}).get('webui') or '')}"
+    )
     normalized["children"] = payload.get("children", [])
     normalized["attachments"] = payload.get("attachments", [])
     normalized["diagram_assets"] = derive_diagram_assets(normalized["attachments"], normalized["image_candidates"])

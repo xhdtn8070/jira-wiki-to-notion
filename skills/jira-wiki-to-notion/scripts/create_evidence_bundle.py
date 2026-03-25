@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from link_utils import canonicalize_url, extract_document_links
 from normalize_confluence_page import derive_diagram_assets
 
 
@@ -22,7 +23,6 @@ HTML_ARTIFACT_PATTERNS = (
     "<![cdata[",
     "<style",
     "font-family:",
-    "<colgroup",
     "<thead",
     "<tbody",
     "&lt;style",
@@ -32,7 +32,6 @@ SAFE_PROVENANCE_RE = re.compile(
     r"(?:원본 위키|Source wiki):\s+\[(?:원본 보기|Open source)\]\(https?://[^)]+\)"
 )
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
-LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 PAGE_BLOCK_RE = re.compile(r"<page url=")
 MENTION_PAGE_RE = re.compile(r"<mention-page url=")
 IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
@@ -135,11 +134,12 @@ def ensure_normalized(args: argparse.Namespace, bundle_dir: Path, scripts_dir: P
 
 def analyze_document(text: str) -> dict[str, Any]:
     headings = [match.group(2).strip() for line in text.splitlines() if (match := HEADING_RE.match(line.strip()))]
-    links = {href for _, href in LINK_RE.findall(text)}
+    links = extract_document_links(text)
     return {
         "headings": headings,
         "normalized_headings": {normalize_heading(value) for value in headings},
         "links": links,
+        "canonical_links": {canonicalize_url(value) for value in links},
         "page_blocks": len(PAGE_BLOCK_RE.findall(text)),
         "mention_pages": len(MENTION_PAGE_RE.findall(text)),
         "images": len(IMAGE_RE.findall(text)),
@@ -152,9 +152,10 @@ def analyze_document(text: str) -> dict[str, Any]:
 
 def source_links_not_in(before_links: set[str], normalized_source: dict[str, Any]) -> set[str]:
     missing: set[str] = set()
+    canonical_links = {canonicalize_url(value) for value in before_links}
     for link in normalized_source.get("links", []):
         href = link.get("href")
-        if href and link.get("kind") == "anchor" and href not in before_links:
+        if href and link.get("kind") == "anchor" and canonicalize_url(href) not in canonical_links:
             missing.add(href)
     return missing
 

@@ -9,9 +9,10 @@ import re
 import sys
 from typing import Any
 
+from link_utils import extract_document_links, notion_safe_url, urls_equivalent
+
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
-LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 
 
 def normalize_title(value: str) -> str:
@@ -30,10 +31,6 @@ def extract_headings(text: str) -> list[str]:
     return headings
 
 
-def extract_links(text: str) -> set[str]:
-    return {href for _, href in LINK_RE.findall(text)}
-
-
 def load_json(path: str) -> dict[str, Any]:
     with open(path, "r", encoding="utf-8") as handle:
         return json.load(handle)
@@ -46,7 +43,7 @@ def load_text(path: str) -> str:
 
 def build_brief(normalized_source: dict[str, Any], notion_text: str) -> dict[str, Any]:
     notion_headings = extract_headings(notion_text)
-    notion_links = extract_links(notion_text)
+    notion_links = extract_document_links(notion_text)
 
     source_sections = normalized_source.get("sections", [])
     source_links = normalized_source.get("links", [])
@@ -72,8 +69,13 @@ def build_brief(normalized_source: dict[str, Any], notion_text: str) -> dict[str
     link_gaps = []
     for link in source_links:
         href = link.get("href")
-        if href and href not in notion_links and link.get("kind") == "anchor":
-            link_gaps.append(link)
+        if href and link.get("kind") == "anchor":
+            if not any(urls_equivalent(href, candidate) for candidate in notion_links):
+                link_copy = dict(link)
+                safe_href = notion_safe_url(href)
+                if safe_href != href:
+                    link_copy["notion_safe_href"] = safe_href
+                link_gaps.append(link_copy)
 
     checklist: list[str] = []
     for heading in add:
@@ -81,7 +83,11 @@ def build_brief(normalized_source: dict[str, Any], notion_text: str) -> dict[str
     for heading in rewrite:
         checklist.append(f"Rewrite existing section from source of truth: {heading}")
     for link in link_gaps:
-        checklist.append(f"Restore source link: {link['href']}")
+        safe_href = link.get("notion_safe_href")
+        if safe_href and safe_href != link["href"]:
+            checklist.append(f"Restore source link with Notion-safe shortcode encoding: {safe_href}")
+        else:
+            checklist.append(f"Restore source link: {link['href']}")
     for image in image_candidates:
         target = image.get("filename") or image.get("url") or "unnamed-image"
         checklist.append(f"Confirm image handling for: {target}")

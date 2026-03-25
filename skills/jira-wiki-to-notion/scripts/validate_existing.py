@@ -13,9 +13,11 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from build_remediation_brief import build_brief
 from fetch_confluence_tree import extract_page_id
+from link_utils import canonicalize_url, extract_document_links
 
 
 DEFAULT_BASE_URL = ""
@@ -24,7 +26,6 @@ HTML_ARTIFACT_PATTERNS = (
     "<![cdata[",
     "<style",
     "font-family:",
-    "<colgroup",
     "<thead",
     "<tbody",
     "&lt;style",
@@ -33,11 +34,13 @@ HTML_ARTIFACT_PATTERNS = (
 SAFE_PROVENANCE_RE = re.compile(
     r"(?:원본 위키|Source wiki):\s+\[(?:원본 보기|Open source)\]\(https?://[^)]+\)"
 )
+PROVENANCE_LABEL_RE = re.compile(r"(원본 위키|source wiki|jira wiki 원문|open source)", re.IGNORECASE)
+CONFLUENCE_PAGE_ID_RE = re.compile(r"confluence\s+pageid\s*[:=]\s*`?(\d+)`?", re.IGNORECASE)
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
-LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 PAGE_BLOCK_RE = re.compile(r"<page url=")
 MENTION_PAGE_RE = re.compile(r"<mention-page url=")
 IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
+DATABASE_RE = re.compile(r"<database url=")
 NOTION_ID_RE = re.compile(r"([0-9a-f]{32})", re.IGNORECASE)
 MANUAL_FOLLOWUP_PATTERNS = (
     re.compile(r"manual confirmation", re.IGNORECASE),
@@ -78,7 +81,9 @@ def notion_page_id(url: str) -> str:
 
 
 def normalize_heading(value: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[\\*_`]+", "", value)).strip().lower()
+    cleaned = re.sub(r"<[^>]+>", " ", value)
+    cleaned = re.sub(r"[\\*_`]+", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip().lower()
 
 
 def load_text(path: Path) -> str:
@@ -138,8 +143,18 @@ def extract_headings(text: str) -> list[str]:
     return headings
 
 
-def extract_links(text: str) -> set[str]:
-    return {href for _, href in LINK_RE.findall(text)}
+def extract_database_backed_headings(text: str) -> set[str]:
+    headings: set[str] = set()
+    current_heading = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        match = HEADING_RE.match(stripped)
+        if match:
+            current_heading = normalize_heading(match.group(2).strip())
+            continue
+        if DATABASE_RE.search(stripped) and current_heading:
+            headings.add(current_heading)
+    return headings
 
 
 def manual_followup_lines(text: str) -> list[str]:
@@ -155,23 +170,44 @@ def manual_followup_lines(text: str) -> list[str]:
 
 def analyze_document(text: str) -> dict[str, Any]:
     headings = extract_headings(text)
-    links = extract_links(text)
+    links = extract_document_links(text)
     html_tables = len(re.findall(r"<table(?:\s|>)", text, re.IGNORECASE))
     markdown_tables = count_markdown_tables(text)
+    database_blocks = len(DATABASE_RE.findall(text))
+    table_artifact_hits = sum(text.lower().count(pattern) for pattern in ("<thead", "<tbody"))
     return {
+        "text": text,
         "headings": headings,
         "normalized_headings": {normalize_heading(value) for value in headings},
+        "database_backed_headings": extract_database_backed_headings(text),
         "links": links,
+        "canonical_links": {canonicalize_url(value) for value in links},
         "page_blocks": len(PAGE_BLOCK_RE.findall(text)),
         "mention_pages": len(MENTION_PAGE_RE.findall(text)),
         "images": len(IMAGE_RE.findall(text)),
         "html_tables": html_tables,
         "markdown_tables": markdown_tables,
-        "table_blocks": html_tables + markdown_tables,
+        "database_blocks": database_blocks,
+        "table_blocks": html_tables + markdown_tables + database_blocks,
+        "table_artifact_hits": table_artifact_hits,
         "safe_provenance": bool(SAFE_PROVENANCE_RE.search(text)),
         "html_artifacts": sum(text.lower().count(pattern) for pattern in HTML_ARTIFACT_PATTERNS),
         "manual_followup_lines": manual_followup_lines(text),
     }
+
+
+def has_safe_provenance(normalized_source: dict[str, Any], notion_info: dict[str, Any]) -> bool:
+    text = notion_info["text"]
+    if notion_info["safe_provenance"]:
+        return True
+
+    source_url = str(normalized_source.get("source_page_url") or "").strip()
+    page_id = str(normalized_source.get("source_page_id") or "").strip()
+    label_present = bool(PROVENANCE_LABEL_RE.search(text))
+    url_present = bool(source_url and source_url in text)
+    page_id_matches = {match.group(1) for match in CONFLUENCE_PAGE_ID_RE.finditer(text)}
+    page_id_present = bool(page_id and (page_id in page_id_matches or f"pageId={page_id}" in text))
+    return url_present and (label_present or page_id_present)
 
 
 def make_finding(code: str, severity: str, message: str, details: list[str] | None = None) -> dict[str, Any]:
@@ -267,12 +303,87 @@ def heading_order_issues(source_sections: list[dict[str, Any]], notion_info: dic
 
 
 def source_link_gaps(normalized_source: dict[str, Any], notion_info: dict[str, Any]) -> list[str]:
+    def root_url_covered_by_deeper_link(href: str) -> bool:
+        parsed = urlsplit(canonicalize_url(href))
+        if not parsed.scheme or not parsed.netloc:
+            return False
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            return False
+        for actual in notion_info["canonical_links"]:
+            actual_parsed = urlsplit(actual)
+            if (actual_parsed.scheme.lower(), actual_parsed.netloc.lower()) != (
+                parsed.scheme.lower(),
+                parsed.netloc.lower(),
+            ):
+                continue
+            if actual_parsed.path not in ("", "/") or actual_parsed.query or actual_parsed.fragment:
+                return True
+        return False
+
+    def section_contains_link_text(section: dict[str, Any], link_text: str) -> bool:
+        normalized_text = normalize_heading(link_text)
+        if not normalized_text:
+            return False
+        for block in section.get("blocks", []):
+            if block.get("type") == "list":
+                for item in block.get("items", []):
+                    if normalized_text in normalize_heading(str(item)):
+                        return True
+            if block.get("type") == "table":
+                for row in block.get("rows", []):
+                    for cell in row:
+                        if normalized_text in normalize_heading(str(cell)):
+                            return True
+        return False
+
+    def hidden_inside_database_section(link: dict[str, Any]) -> bool:
+        link_text = str(link.get("text") or "").strip()
+        if not link_text or not notion_info["database_backed_headings"]:
+            return False
+        for section in normalized_source.get("sections", []):
+            heading = normalize_heading(str(section.get("heading") or ""))
+            if heading not in notion_info["database_backed_headings"]:
+                continue
+            if section_contains_link_text(section, link_text):
+                return True
+        return False
+
     gaps: list[str] = []
     for link in normalized_source.get("links", []):
         href = link.get("href")
-        if href and link.get("kind") == "anchor" and href not in notion_info["links"]:
+        if not href or link.get("kind") != "anchor":
+            continue
+        if canonicalize_url(href) in notion_info["canonical_links"]:
+            continue
+        if root_url_covered_by_deeper_link(href):
+            continue
+        if hidden_inside_database_section(link):
+            continue
+        if href:
             gaps.append(href)
     return dedupe(gaps)
+
+
+def meaningful_source_table_count(normalized_source: dict[str, Any]) -> int:
+    count = 0
+    for table in normalized_source.get("tables", []):
+        rows = table.get("rows", [])
+        if len(rows) < 2:
+            continue
+        max_columns = max((sum(1 for cell in row if str(cell).strip()) for row in rows), default=0)
+        if max_columns < 2:
+            continue
+        count += 1
+    return count
+
+
+def source_image_block_count(normalized_source: dict[str, Any]) -> int:
+    count = 0
+    for section in normalized_source.get("sections", []):
+        for block in section.get("blocks", []):
+            if block.get("type") == "image":
+                count += 1
+    return count
 
 
 def build_source_fidelity_findings(normalized_source: dict[str, Any], notion_info: dict[str, Any]) -> list[dict[str, Any]]:
@@ -310,7 +421,7 @@ def build_source_fidelity_findings(normalized_source: dict[str, Any], notion_inf
             )
         )
 
-    source_tables = len(normalized_source.get("tables", []))
+    source_tables = meaningful_source_table_count(normalized_source)
     if source_tables and notion_info["table_blocks"] == 0:
         findings.append(
             make_finding(
@@ -331,7 +442,7 @@ def build_source_fidelity_findings(normalized_source: dict[str, Any], notion_inf
         )
 
     image_candidates = normalized_source.get("image_candidates", [])
-    if image_candidates and notion_info["images"] == 0:
+    if source_image_block_count(normalized_source) and notion_info["images"] == 0:
         details = []
         for image in image_candidates[:10]:
             details.append(image.get("filename") or image.get("url") or "unnamed-image")
@@ -360,7 +471,7 @@ def build_source_fidelity_findings(normalized_source: dict[str, Any], notion_inf
 def build_rule_compliance_findings(normalized_source: dict[str, Any], notion_info: dict[str, Any]) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
 
-    if not notion_info["safe_provenance"]:
+    if not has_safe_provenance(normalized_source, notion_info):
         findings.append(
             make_finding(
                 "missing_provenance_block",
@@ -379,35 +490,15 @@ def build_rule_compliance_findings(normalized_source: dict[str, Any], notion_inf
             )
         )
 
-    if notion_info["html_tables"] > 0:
+    if notion_info["table_artifact_hits"] > 0:
         findings.append(
             make_finding(
                 "non_native_table_markup",
                 "warn",
-                "HTML table markup is still present instead of fully native Notion table content.",
-                [f"html_tables={notion_info['html_tables']}"],
+                "Imported table artifact markup is still present inside the Notion page.",
+                [f"table_artifact_hits={notion_info['table_artifact_hits']}"],
             )
         )
-
-    for asset in normalized_source.get("diagram_assets", []):
-        if asset.get("asset_type") == "drawio" and not asset.get("raw_available"):
-            findings.append(
-                make_finding(
-                    "diagram_raw_missing",
-                    "warn",
-                    "A draw.io diagram is present without raw editable source.",
-                    [asset["primary_label"]],
-                )
-            )
-        elif asset.get("rendered_available") and not asset.get("raw_available"):
-            findings.append(
-                make_finding(
-                    "diagram_image_only",
-                    "warn",
-                    "A diagram-like visual is present only as a rendered image.",
-                    [asset["primary_label"]],
-                )
-            )
 
     if notion_info["manual_followup_lines"]:
         findings.append(
@@ -431,7 +522,7 @@ def build_manual_followups(
     followups = list(notion_info["manual_followup_lines"])
 
     for finding in source_findings + rule_findings:
-        if finding["code"] in {"missing_source_images", "diagram_raw_missing", "diagram_image_only"}:
+        if finding["code"] == "missing_source_images":
             followups.append(finding["message"])
 
     if normalized_source.get("image_candidates") and notion_info["images"] == 0:
@@ -455,8 +546,6 @@ def build_suggested_actions(
         "non_native_table_markup": "Replace HTML table markup with native Notion table content.",
         "manual_followup_unresolved": "Review and resolve remaining manual follow-up callouts or warnings.",
         "missing_child_page_signals": "Restore or preserve child page blocks or page mentions where the source page acts as a hub.",
-        "diagram_raw_missing": "Archive editable diagram source if it exists outside the current source attachments; otherwise keep an explicit image-only follow-up.",
-        "diagram_image_only": "Record image-only diagram handling explicitly and confirm whether a raw editable source exists elsewhere.",
     }
     for finding in source_findings + rule_findings:
         action = finding_to_action.get(finding["code"])

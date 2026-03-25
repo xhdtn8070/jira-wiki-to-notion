@@ -170,7 +170,7 @@ def fetch_page(base_url: str, token: str, page_id: str, insecure: bool = False) 
         token,
         f"/rest/api/content/{page_id}",
         insecure=insecure,
-        expand="space,version,ancestors,body.storage,children.page",
+        expand="space,version,ancestors,body.storage,body.view,body.export_view,body.styled_view,children.page",
     )
     attachments = paginate(
         base_url,
