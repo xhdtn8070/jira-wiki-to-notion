@@ -33,6 +33,10 @@
 - 헤딩 정리 및 원문 순서에 맞는 섹션 재구성
 - HTML/CSS/import 잔재 제거
 - 표를 Notion 네이티브 형태로 정리
+- 의미를 가지는 원본 표 배경색은 가장 가까운 Notion 표 셀 색으로 보존
+- Confluence `expand` 매크로를 Notion 펼치기(toggle/details)로 복구
+- Confluence `ui-tabs` / `ui-tab`을 Notion 탭으로 복구
+- draw.io 비교 섹션이 잘못 DB로 바뀐 경우 시각 비교 구조로 복구
 - 깨진 링크 복구 및 중요한 링크 유지
 - 외부 URL은 원문 목적지를 유지한다. 단, Notion이 `/:x:/` 같은 shortcode 경로를 이모지로 바꾸는 경우에는 `/%3Ax%3A/` 형태로 안전 인코딩한다.
 - child page, page mention 등 기존 구조 보존
@@ -74,6 +78,7 @@ $CODEX_HOME/skill-runs/jira-wiki-to-notion/<notion-page-id>/<timestamp>/
 - 이미지 업로드가 실패하면 조용히 넘어가지 않고, 후속 확인이 필요하다는 사실을 남깁니다.
 - draw.io raw source를 구하지 못하면 렌더된 이미지는 유지하고, evidence bundle에는 `image-only` 상태로 기록합니다.
 - draw.io raw는 확보했지만 Notion 업로드가 실패하면, raw 파일은 bundle에 남기고 validation/manual follow-up으로 추적합니다.
+- 탭/펼치기 같은 매크로가 import 과정에서 artifact text로 깨졌다면, 구조를 복구하기 전에는 성공으로 간주하지 않습니다.
 
 ## 최소 입력값
 

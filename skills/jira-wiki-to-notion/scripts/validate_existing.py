@@ -43,7 +43,11 @@ MENTION_PAGE_RE = re.compile(r"<mention-page url=")
 IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
 FILE_RE = re.compile(r'<file\s+src="([^"]+)"[^>]*>(.*?)</file>', re.IGNORECASE | re.DOTALL)
 DATABASE_RE = re.compile(r"<database url=")
+TABLE_COLOR_RE = re.compile(r"<(?:td|tr|col)\s+[^>]*color=\"([^\"]+)\"", re.IGNORECASE)
 NOTION_ID_RE = re.compile(r"([0-9a-f]{32})", re.IGNORECASE)
+TABS_RE = re.compile(r"<tabs>", re.IGNORECASE)
+DETAILS_RE = re.compile(r"<details\b|toggle=\"true\"", re.IGNORECASE)
+LEGACY_EXPAND_RE = re.compile(r"여기를 클릭하여 펼치기|click to expand", re.IGNORECASE)
 MANUAL_FOLLOWUP_PATTERNS = (
     re.compile(r"manual confirmation", re.IGNORECASE),
     re.compile(r"manual follow-?up", re.IGNORECASE),
@@ -145,6 +149,20 @@ def extract_headings(text: str) -> list[str]:
     return headings
 
 
+def extract_sections(text: str) -> dict[str, str]:
+    sections: dict[str, list[str]] = {}
+    current_heading = ""
+    for line in text.splitlines():
+        match = HEADING_RE.match(line.strip())
+        if match:
+            current_heading = normalize_heading(match.group(2).strip())
+            sections.setdefault(current_heading, [])
+            continue
+        if current_heading:
+            sections[current_heading].append(line)
+    return {heading: "\n".join(lines).strip() for heading, lines in sections.items()}
+
+
 def extract_database_backed_headings(text: str) -> set[str]:
     headings: set[str] = set()
     current_heading = ""
@@ -178,11 +196,13 @@ def analyze_document(text: str) -> dict[str, Any]:
     html_tables = len(re.findall(r"<table(?:\s|>)", text, re.IGNORECASE))
     markdown_tables = count_markdown_tables(text)
     database_blocks = len(DATABASE_RE.findall(text))
+    table_color_tokens = sorted(set(TABLE_COLOR_RE.findall(text)))
     table_artifact_hits = sum(text.lower().count(pattern) for pattern in ("<thead", "<tbody"))
     return {
         "text": text,
         "headings": headings,
         "normalized_headings": {normalize_heading(value) for value in headings},
+        "section_bodies": extract_sections(text),
         "database_backed_headings": extract_database_backed_headings(text),
         "links": links,
         "canonical_links": {canonicalize_url(value) for value in links},
@@ -195,12 +215,80 @@ def analyze_document(text: str) -> dict[str, Any]:
         "markdown_tables": markdown_tables,
         "database_blocks": database_blocks,
         "table_blocks": html_tables + markdown_tables + database_blocks,
+        "table_color_tokens": table_color_tokens,
         "table_artifact_hits": table_artifact_hits,
         "safe_provenance": bool(SAFE_PROVENANCE_RE.search(text)),
         "html_artifacts": sum(text.lower().count(pattern) for pattern in HTML_ARTIFACT_PATTERNS),
+        "legacy_expand_artifacts": dedupe(LEGACY_EXPAND_RE.findall(text)),
         "manual_followup_lines": manual_followup_lines(text),
         "diagram_section": diagram_section,
     }
+
+
+def iter_source_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for block in blocks:
+        items.append(block)
+        if block.get("type") == "toggle":
+            items.extend(iter_source_blocks(block.get("blocks", [])))
+        if block.get("type") == "tabs":
+            for tab in block.get("tabs", []):
+                items.extend(iter_source_blocks(tab.get("blocks", [])))
+        if block.get("type") == "table":
+            for row in block.get("cell_rows", []):
+                for cell in row:
+                    items.extend(iter_source_blocks(cell.get("blocks", [])))
+    return items
+
+
+def source_sections_with_block_type(normalized_source: dict[str, Any], block_type: str) -> list[str]:
+    headings: list[str] = []
+    for section in normalized_source.get("sections", []):
+        section_heading = str(section.get("heading") or "").strip()
+        if not section_heading:
+            continue
+        if any(block.get("type") == block_type for block in iter_source_blocks(section.get("blocks", []))):
+            headings.append(section_heading)
+    return dedupe(headings)
+
+
+def source_compare_sections(normalized_source: dict[str, Any]) -> list[str]:
+    headings: list[str] = []
+    for section in normalized_source.get("sections", []):
+        for block in section.get("blocks", []):
+            if block.get("type") != "table":
+                continue
+            header_row = block.get("cell_rows", [])[:1]
+            if not header_row:
+                continue
+            header_values = [normalize_heading(str(cell.get("text") or "")) for cell in header_row[0]]
+            if not {"as-is", "to-be"}.issubset(set(header_values)):
+                continue
+            diagram_present = False
+            for row in block.get("cell_rows", [])[1:]:
+                for cell in row:
+                    if any(item.get("type") == "diagram" for item in iter_source_blocks(cell.get("blocks", []))):
+                        diagram_present = True
+                        break
+                if diagram_present:
+                    break
+            if diagram_present:
+                heading = str(section.get("heading") or "").strip()
+                if heading:
+                    headings.append(heading)
+    return dedupe(headings)
+
+
+def notion_section_body(notion_info: dict[str, Any], heading: str) -> str:
+    return str(notion_info["section_bodies"].get(normalize_heading(heading), "") or "")
+
+
+def section_has_tabs(section_body: str) -> bool:
+    return bool(TABS_RE.search(section_body))
+
+
+def section_has_toggle(section_body: str) -> bool:
+    return bool(DETAILS_RE.search(section_body))
 
 
 def has_safe_provenance(normalized_source: dict[str, Any], notion_info: dict[str, Any]) -> bool:
@@ -384,6 +472,17 @@ def meaningful_source_table_count(normalized_source: dict[str, Any]) -> int:
     return count
 
 
+def colored_source_table_details(normalized_source: dict[str, Any]) -> list[str]:
+    details: list[str] = []
+    for index, table in enumerate(normalized_source.get("tables", []), start=1):
+        if not table.get("has_semantic_color"):
+            continue
+        section = str(table.get("section") or "").strip() or f"table#{index}"
+        palette = ", ".join(table.get("palette") or [])
+        details.append(f"{section} [{palette}]")
+    return details
+
+
 def source_image_block_count(normalized_source: dict[str, Any]) -> int:
     count = 0
     for section in normalized_source.get("sections", []):
@@ -448,6 +547,17 @@ def build_source_fidelity_findings(normalized_source: dict[str, Any], notion_inf
             )
         )
 
+    colored_tables = colored_source_table_details(normalized_source)
+    if colored_tables and not notion_info["table_color_tokens"]:
+        findings.append(
+            make_finding(
+                "missing_meaningful_table_colors",
+                "warn",
+                "The source uses meaningful table background colors, but the Notion page has no detectable colored table cells.",
+                colored_tables,
+            )
+        )
+
     image_candidates = normalized_source.get("image_candidates", [])
     if source_image_block_count(normalized_source) and notion_info["images"] == 0:
         details = []
@@ -469,6 +579,54 @@ def build_source_fidelity_findings(normalized_source: dict[str, Any], notion_inf
                 "warn",
                 "The source page has child pages, but the Notion page shows no page blocks or page mentions.",
                 [f"source_children={len(normalized_source.get('children', []))}"],
+            )
+        )
+
+    missing_tabs = [
+        heading for heading in source_sections_with_block_type(normalized_source, "tabs") if not section_has_tabs(notion_section_body(notion_info, heading))
+    ]
+    if missing_tabs:
+        findings.append(
+            make_finding(
+                "missing_source_tabs",
+                "fail",
+                "The source contains ui-tabs/ui-tab content, but the corresponding Notion sections do not contain tabs.",
+                missing_tabs,
+            )
+        )
+
+    missing_toggles = [
+        heading
+        for heading in source_sections_with_block_type(normalized_source, "toggle")
+        if not section_has_toggle(notion_section_body(notion_info, heading))
+    ]
+    if missing_toggles:
+        findings.append(
+            make_finding(
+                "missing_source_toggles",
+                "fail",
+                "The source contains expand content, but the corresponding Notion sections do not contain toggles/details.",
+                missing_toggles,
+            )
+        )
+
+    damaged_compare_sections: list[str] = []
+    for heading in source_compare_sections(normalized_source):
+        section_body = notion_section_body(notion_info, heading)
+        if not section_body:
+            continue
+        image_count = len(IMAGE_RE.findall(section_body))
+        if "<database url=" in section_body:
+            continue
+        if image_count < 2 and "<columns>" not in section_body and "<tabs>" not in section_body:
+            damaged_compare_sections.append(heading)
+    if damaged_compare_sections:
+        findings.append(
+            make_finding(
+                "damaged_compare_sections",
+                "fail",
+                "A source compare section is present, but the Notion section no longer renders as a usable visual comparison.",
+                damaged_compare_sections,
             )
         )
 
@@ -565,6 +723,29 @@ def build_rule_compliance_findings(normalized_source: dict[str, Any], notion_inf
             )
         )
 
+    if notion_info["legacy_expand_artifacts"]:
+        findings.append(
+            make_finding(
+                "legacy_expand_artifacts_present",
+                "fail",
+                "Legacy expand placeholder text is still visible instead of a native Notion toggle/details block.",
+                notion_info["legacy_expand_artifacts"],
+            )
+        )
+
+    compare_db_sections = [
+        heading for heading in source_compare_sections(normalized_source) if "<database url=" in notion_section_body(notion_info, heading)
+    ]
+    if compare_db_sections:
+        findings.append(
+            make_finding(
+                "compare_section_rendered_as_database",
+                "fail",
+                "A visual AS-IS/TO-BE compare section was incorrectly rendered as a database block.",
+                compare_db_sections,
+            )
+        )
+
     if normalized_source.get("diagram_assets") and not notion_info["diagram_section"]["present"]:
         findings.append(
             make_finding(
@@ -611,9 +792,15 @@ def build_suggested_actions(
         "missing_provenance_block": "Add a provenance block with the source page URL and Confluence page ID.",
         "html_artifacts_present": "Remove imported HTML or CSS artifacts and rebuild the affected content as native Notion blocks.",
         "non_native_table_markup": "Replace HTML table markup with native Notion table content.",
+        "missing_source_tabs": "Rebuild source ui-tabs/ui-tab groups as native Notion tabs with the original tab titles.",
+        "missing_source_toggles": "Restore Confluence expand content as a native Notion toggle/details block.",
+        "damaged_compare_sections": "Rebuild the AS-IS/TO-BE compare section as a visual comparison instead of flattened text.",
+        "legacy_expand_artifacts_present": "Remove legacy expand placeholder text such as `여기를 클릭하여 펼치기...` and restore a native toggle.",
+        "compare_section_rendered_as_database": "Replace the accidental inline database with a visual compare section that keeps the source diagrams.",
         "manual_followup_unresolved": "Review and resolve remaining manual follow-up callouts or warnings.",
         "corrupted_shortcode_links_present": "Replace corrupted external shortcode paths like `❌` with a Notion-safe encoded form such as `%3Ax%3A` while preserving the source destination.",
         "missing_child_page_signals": "Restore or preserve child page blocks or page mentions where the source page acts as a hub.",
+        "missing_meaningful_table_colors": "Rebuild meaning-bearing source table cells with the nearest Notion table cell background colors.",
         "missing_diagram_sources_section": f"Add a `{DEFAULT_DIAGRAM_SECTION_TITLE}` toggle section for editable diagram sources.",
         "diagram_raw_not_uploaded": "Upload draw.io raw files into the Notion diagram sources section.",
         "diagram_image_only_not_marked": "Mark diagrams without editable raw sources as image-only in the Notion diagram sources section.",

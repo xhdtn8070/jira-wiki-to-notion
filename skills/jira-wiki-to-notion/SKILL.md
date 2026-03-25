@@ -27,6 +27,10 @@ This skill supports three workflows:
 - Heading cleanup and source-order section reconstruction
 - HTML or pasted-import artifact cleanup
 - Table reconstruction into Notion-native tables
+- Preservation of meaning-bearing source table background colors with the nearest Notion table cell colors
+- Confluence `expand` to Notion toggle/details reconstruction
+- Confluence `ui-tabs` / `ui-tab` to Notion tabs reconstruction
+- Diagram compare sections restored as visual comparisons instead of accidental database blocks
 - Link recovery and preservation
 - Exact external URL preservation. If Notion rewrites shortcode-like path segments such as `/:x:/`, encode the colons as `%3A` so the destination stays correct.
 - Child page and mention preservation
@@ -60,6 +64,7 @@ This skill supports three workflows:
 - If a screenshot upload fails, leave a visible follow-up note in the page.
 - If draw.io raw data is unavailable, keep the rendered image and record the diagram as `image-only` in the evidence bundle.
 - If raw diagram upload to Notion fails, keep the downloaded raw file in the bundle and surface the gap through validation and manual follow-up output.
+- If imported macro content such as tabs or expand blocks was flattened into artifact text, rebuild the structure before declaring success.
 
 ## Minimal Shared Inputs
 
