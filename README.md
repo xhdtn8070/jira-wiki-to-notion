@@ -23,6 +23,11 @@ Korean version: [README.ko.md](./README.ko.md)
 - `create_from_source`
 - `validate_existing`
 
+## Recent Validation Improvements
+
+- Repeated headings are now matched in occurrence order during validation, which avoids false order warnings on pages that legitimately reuse the same heading text.
+- Markdown link extraction now handles URLs that contain parentheses, which keeps long Swagger, SharePoint, and sequence-diagram links from being truncated during validation.
+
 ## Install In Codex
 
 Use the Git-based installer path by default:

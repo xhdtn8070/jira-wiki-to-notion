@@ -8,7 +8,6 @@ import re
 import urllib.parse
 
 
-LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 RAW_URL_RE = re.compile(r"(?<![\w@])(https?://[^\s<>\"']+)")
 SHORTCODE_SEGMENT_RE = re.compile(r"/:([a-z0-9_+-]+):/", re.IGNORECASE)
 BROKEN_X_SEGMENT_RE = re.compile(r"/(?:%E2%9D%8C|❌)/", re.IGNORECASE)
@@ -71,13 +70,48 @@ def urls_equivalent(expected: str, actual: str) -> bool:
     return canonicalize_url(expected) == canonicalize_url(actual)
 
 
+def extract_markdown_link_hrefs(text: str) -> list[tuple[int, int, str]]:
+    matches: list[tuple[int, int, str]] = []
+    cursor = 0
+    while cursor < len(text):
+        label_start = text.find("[", cursor)
+        if label_start == -1:
+            break
+        url_start_marker = text.find("](", label_start)
+        if url_start_marker == -1:
+            break
+        url_start = url_start_marker + 2
+        depth = 1
+        cursor = url_start
+        while cursor < len(text):
+            char = text[cursor]
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    matches.append((label_start, cursor + 1, text[url_start:cursor]))
+                    cursor += 1
+                    break
+            cursor += 1
+        else:
+            break
+    return matches
+
+
 def extract_document_links(text: str) -> set[str]:
-    links = {
-        sanitized
-        for _, href in LINK_RE.findall(text)
-        if (sanitized := sanitize_extracted_url(href))
-    }
-    scrubbed = LINK_RE.sub(" ", text)
+    markdown_links = extract_markdown_link_hrefs(text)
+    links = {sanitized for _, _, href in markdown_links if (sanitized := sanitize_extracted_url(href))}
+
+    scrubbed_parts: list[str] = []
+    last_index = 0
+    for start, end, _ in markdown_links:
+        scrubbed_parts.append(text[last_index:start])
+        scrubbed_parts.append(" " * max(end - start, 1))
+        last_index = end
+    scrubbed_parts.append(text[last_index:])
+    scrubbed = "".join(scrubbed_parts)
+
     links.update(
         sanitized
         for match in RAW_URL_RE.finditer(scrubbed)

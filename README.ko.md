@@ -23,6 +23,11 @@ Jira/Confluence 위키 페이지를 Notion 문서로 정리하고, 이미 옮겨
 - `create_from_source`
 - `validate_existing`
 
+## 최근 validation 개선
+
+- 같은 제목의 헤딩이 여러 번 반복되는 문서는 occurrence 순서대로 비교해서, 정상 문서가 잘못된 순서 경고를 받지 않도록 했습니다.
+- Markdown 링크 안의 URL에 괄호가 들어가도 끝까지 추출하도록 보완해서, 긴 Swagger, SharePoint, sequence diagram 링크가 validation 중간에 잘리지 않게 했습니다.
+
 ## Codex에 설치하기
 
 기본적으로는 Git 기반 설치 경로를 사용하세요.

@@ -388,10 +388,17 @@ def heading_order_issues(source_sections: list[dict[str, Any]], notion_info: dic
     source_headings = [heading for heading in source_headings if heading]
     source_indexes: list[int] = []
     notion_order = [normalize_heading(heading) for heading in notion_info["headings"]]
+    next_search_start = 0
     for heading in source_headings:
         normalized = normalize_heading(heading)
-        if normalized in notion_info["normalized_headings"]:
-            source_indexes.append(notion_order.index(normalized))
+        if normalized not in notion_info["normalized_headings"]:
+            continue
+        try:
+            match_index = notion_order.index(normalized, next_search_start)
+        except ValueError:
+            match_index = notion_order.index(normalized)
+        source_indexes.append(match_index)
+        next_search_start = match_index + 1
     if source_indexes != sorted(source_indexes):
         return source_headings
     return []

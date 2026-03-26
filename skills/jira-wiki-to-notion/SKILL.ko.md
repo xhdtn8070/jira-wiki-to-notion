@@ -108,6 +108,9 @@ source 페이지에 descendant가 있으면 `target_notion_url` 은 대응되는
 
 `validate_existing`에서는 현재 Notion 페이지를 local text dump로 저장한 뒤 validator 스크립트를 실행합니다.
 
+validator는 반복되는 동일 헤딩을 occurrence 기준으로 비교하고, URL 내부에 괄호가 들어간 Markdown 링크도 끝까지 추출해야 합니다.  
+즉 Swagger, SharePoint, sequence diagram 같은 긴 링크 때문에 false warning 이 나면 안 됩니다.
+
 ## 고급 입력값
 
 - `operation_mode`
