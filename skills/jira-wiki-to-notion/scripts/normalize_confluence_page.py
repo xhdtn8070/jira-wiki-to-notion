@@ -298,6 +298,9 @@ def make_block(node: ET.Element) -> dict[str, Any] | None:
 
 def requires_bs4_storage_parse(storage_value: str) -> bool:
     interesting_macros = (
+        "<ac:layout",
+        "<ac:layout-section",
+        "<ac:layout-cell",
         'ac:name="ui-tab"',
         "ac:name='ui-tab'",
         'ac:name="ui-tabs"',

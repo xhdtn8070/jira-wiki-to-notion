@@ -9,7 +9,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 from normalize_confluence_page import parse_storage_body  # noqa: E402
-from validate_existing import analyze_document, build_source_fidelity_findings  # noqa: E402
+from validate_existing import analyze_document, build_source_fidelity_findings, ordered_missing_headings  # noqa: E402
 
 
 STANDALONE_UI_TAB_STORAGE = """
@@ -58,6 +58,30 @@ UI_TABS_WITH_COLORED_TABLE_STORAGE = """
     </ac:structured-macro>
   </ac:rich-text-body>
 </ac:structured-macro>
+""".strip()
+
+LAYOUT_WITH_COLORED_TABLE_STORAGE = """
+<ac:layout>
+  <ac:layout-section ac:type="single">
+    <ac:layout-cell>
+      <h2><strong>통합관리자 권한</strong></h2>
+      <table class="relative-table wrapped">
+        <thead>
+          <tr>
+            <th class="highlight-#172b4d" data-highlight-colour="#172b4d">메뉴</th>
+            <th class="highlight-#5243aa" data-highlight-colour="#5243aa">역할</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>대시보드</td>
+            <td>서비스 운영자</td>
+          </tr>
+        </tbody>
+      </table>
+    </ac:layout-cell>
+  </ac:layout-section>
+</ac:layout>
 """.strip()
 
 
@@ -118,6 +142,25 @@ class PipelineRegressionTests(unittest.TestCase):
         findings = build_source_fidelity_findings(normalized_source, notion_info, source_page_payload)
 
         self.assertNotIn("source_normalization_color_markers_lost", {finding["code"] for finding in findings})
+
+    def test_normalize_collects_tables_inside_layout_sections(self) -> None:
+        normalized = parse_storage_body(LAYOUT_WITH_COLORED_TABLE_STORAGE)
+
+        colored_tables = [table for table in normalized["tables"] if table.get("has_semantic_color")]
+        self.assertEqual(len(colored_tables), 1)
+        self.assertEqual(colored_tables[0].get("section"), "통합관리자 권한")
+        self.assertIn("blue_bg", set(colored_tables[0].get("palette", [])))
+
+    def test_empty_source_sections_are_not_reported_as_missing(self) -> None:
+        notion_info = analyze_document("## 포인트 사용\n")
+        source_sections = [
+            {"heading": "포인트 사용", "blocks": [{"type": "paragraph", "text": "본문"}]},
+            {"heading": "true 포인트 사용 false auto top true 1776 4", "blocks": []},
+        ]
+
+        missing = ordered_missing_headings(source_sections, notion_info)
+
+        self.assertEqual(missing, [])
 
 
 if __name__ == "__main__":

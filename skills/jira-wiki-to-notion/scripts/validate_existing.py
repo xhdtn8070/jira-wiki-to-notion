@@ -539,13 +539,15 @@ def ordered_missing_headings(source_sections: list[dict[str, Any]], notion_info:
     missing: list[str] = []
     for section in source_sections:
         heading = str(section.get("heading") or "").strip()
+        if not section.get("blocks"):
+            continue
         if heading and normalize_heading(heading) not in notion_info["normalized_headings"]:
             missing.append(heading)
     return missing
 
 
 def heading_order_issues(source_sections: list[dict[str, Any]], notion_info: dict[str, Any]) -> list[str]:
-    source_headings = [str(section.get("heading") or "").strip() for section in source_sections]
+    source_headings = [str(section.get("heading") or "").strip() for section in source_sections if section.get("blocks")]
     source_headings = [heading for heading in source_headings if heading]
     source_indexes: list[int] = []
     notion_order = [normalize_heading(heading) for heading in notion_info["headings"]]
