@@ -141,6 +141,43 @@ def build_cell_record(cell_text: str, tag_name: str, raw_hex: str | None, notion
     return record
 
 
+def collect_tables_from_blocks(blocks: list[dict[str, Any]], section_heading: str | None) -> list[dict[str, Any]]:
+    tables: list[dict[str, Any]] = []
+    for block in blocks:
+        block_type = str(block.get("type") or "")
+        if block_type == "table":
+            tables.append(
+                {
+                    "section": section_heading,
+                    "rows": block.get("rows", []),
+                    "cell_rows": block.get("cell_rows", []),
+                    "has_semantic_color": block.get("has_semantic_color", False),
+                    "palette": block.get("palette", []),
+                }
+            )
+            for row in block.get("cell_rows", []):
+                for cell in row:
+                    tables.extend(collect_tables_from_blocks(cell.get("blocks", []), section_heading))
+            continue
+
+        if block_type == "tabs":
+            for tab in block.get("tabs", []):
+                tables.extend(collect_tables_from_blocks(tab.get("blocks", []), section_heading))
+            continue
+
+        if block_type == "toggle":
+            tables.extend(collect_tables_from_blocks(block.get("blocks", []), section_heading))
+
+    return tables
+
+
+def collect_normalized_tables(intro_blocks: list[dict[str, Any]], sections: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    tables = collect_tables_from_blocks(intro_blocks, None)
+    for section in sections:
+        tables.extend(collect_tables_from_blocks(section.get("blocks", []), str(section.get("heading") or "").strip() or None))
+    return tables
+
+
 def serialize_table(node: ET.Element) -> dict[str, Any]:
     rows: list[list[str]] = []
     cell_rows: list[list[dict[str, Any]]] = []
@@ -289,7 +326,6 @@ def parse_storage_body(storage_value: str) -> dict[str, Any]:
         return parse_storage_body_bs4(storage_value)
     sections: list[dict[str, Any]] = []
     intro_blocks: list[dict[str, Any]] = []
-    tables: list[dict[str, Any]] = []
     current_section: dict[str, Any] | None = None
 
     for child in list(root):
@@ -304,16 +340,6 @@ def parse_storage_body(storage_value: str) -> dict[str, Any]:
             }
             sections.append(current_section)
             continue
-        if block["type"] == "table":
-            tables.append(
-                {
-                    "section": (current_section or {}).get("heading"),
-                    "rows": block["rows"],
-                    "cell_rows": block.get("cell_rows", []),
-                    "has_semantic_color": block.get("has_semantic_color", False),
-                    "palette": block.get("palette", []),
-                }
-            )
         if current_section is None:
             intro_blocks.append(block)
         else:
@@ -332,7 +358,7 @@ def parse_storage_body(storage_value: str) -> dict[str, Any]:
     return {
         "summary": " ".join(summary_chunks).strip(),
         "sections": sections,
-        "tables": tables,
+        "tables": collect_normalized_tables(intro_blocks, sections),
         "links": links,
         "attachment_refs": attachment_refs,
         "image_candidates": image_candidates,
@@ -554,6 +580,17 @@ def macro_to_block(tag: Tag) -> dict[str, Any] | None:
     return None
 
 
+def generic_macro_blocks(tag: Tag) -> list[dict[str, Any]]:
+    body = bs4_macro_body(tag)
+    if body:
+        nested_blocks = bs4_blocks_from_container(body)
+        if nested_blocks:
+            return nested_blocks
+
+    block = macro_to_block(tag)
+    return [block] if block else []
+
+
 def paragraph_blocks(tag: Tag) -> list[dict[str, Any]]:
     blocks: list[dict[str, Any]] = []
     text = bs4_inline_text_without_macros(tag)
@@ -562,9 +599,13 @@ def paragraph_blocks(tag: Tag) -> list[dict[str, Any]]:
     for child in bs4_direct_tags(tag):
         child_name = bs4_name(child)
         if child_name.endswith("structured-macro"):
-            block = macro_to_block(child)
-            if block:
-                blocks.append(block)
+            macro_name = bs4_macro_name(child)
+            if macro_name in {"drawio", "ui-tabs", "expand"}:
+                block = macro_to_block(child)
+                if block:
+                    blocks.append(block)
+            else:
+                blocks.extend(generic_macro_blocks(child))
         elif child_name.endswith("image"):
             blocks.append({"type": "image", "text": bs4_text(child)})
     return blocks
@@ -593,9 +634,13 @@ def bs4_blocks_from_container(root: Tag) -> list[dict[str, Any]]:
                 blocks.append(table)
             continue
         if name.endswith("structured-macro"):
-            block = macro_to_block(child)
-            if block:
-                blocks.append(block)
+            macro_name = bs4_macro_name(child)
+            if macro_name in {"drawio", "ui-tabs", "expand"}:
+                block = macro_to_block(child)
+                if block:
+                    blocks.append(block)
+            else:
+                blocks.extend(generic_macro_blocks(child))
             continue
         if name.endswith("image"):
             blocks.append({"type": "image", "text": bs4_text(child)})
@@ -640,7 +685,6 @@ def parse_storage_body_bs4(storage_value: str) -> dict[str, Any]:
     root = soup.body or soup
     sections: list[dict[str, Any]] = []
     intro_blocks: list[dict[str, Any]] = []
-    tables: list[dict[str, Any]] = []
     current_section: dict[str, Any] | None = None
 
     for block in bs4_blocks_from_container(root):
@@ -654,16 +698,6 @@ def parse_storage_body_bs4(storage_value: str) -> dict[str, Any]:
             }
             sections.append(current_section)
             continue
-        if block["type"] == "table":
-            tables.append(
-                {
-                    "section": (current_section or {}).get("heading"),
-                    "rows": block["rows"],
-                    "cell_rows": block.get("cell_rows", []),
-                    "has_semantic_color": block.get("has_semantic_color", False),
-                    "palette": block.get("palette", []),
-                }
-            )
         if current_section is None:
             intro_blocks.append(block)
         else:
@@ -721,7 +755,7 @@ def parse_storage_body_bs4(storage_value: str) -> dict[str, Any]:
     return {
         "summary": " ".join(summary_chunks).strip(),
         "sections": sections,
-        "tables": tables,
+        "tables": collect_normalized_tables(intro_blocks, sections),
         "links": links,
         "attachment_refs": attachment_refs,
         "image_candidates": image_candidates,

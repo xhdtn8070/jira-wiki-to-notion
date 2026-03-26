@@ -79,6 +79,7 @@ $CODEX_HOME/skill-runs/jira-wiki-to-notion/<notion-page-id>/<timestamp>/
 - draw.io raw source를 구하지 못하면 렌더된 이미지는 유지하고, evidence bundle에는 `image-only` 상태로 기록합니다.
 - draw.io raw는 확보했지만 Notion 업로드가 실패하면, raw 파일은 bundle에 남기고 validation/manual follow-up으로 추적합니다.
 - 탭/펼치기 같은 매크로가 import 과정에서 artifact text로 깨졌다면, 구조를 복구하기 전에는 성공으로 간주하지 않습니다.
+- validation 단계에서는 원본의 의미 있는 표 색상 같은 raw marker를 normalized 결과와 교차 확인해서, normalize 누락이 조용히 통과하지 않도록 해야 합니다.
 
 ## 최소 입력값
 
@@ -107,9 +108,7 @@ source 페이지에 descendant가 있으면 `target_notion_url` 은 대응되는
 - 사용자가 고급 제어를 원할 때만 추가 입력을 받는다.
 
 `validate_existing`에서는 현재 Notion 페이지를 local text dump로 저장한 뒤 validator 스크립트를 실행합니다.
-
-validator는 반복되는 동일 헤딩을 occurrence 기준으로 비교하고, URL 내부에 괄호가 들어간 Markdown 링크도 끝까지 추출해야 합니다.  
-즉 Swagger, SharePoint, sequence diagram 같은 긴 링크 때문에 false warning 이 나면 안 됩니다.
+가능하면 archived raw source page JSON과 normalized output을 함께 보관하고 사용해서, normalize 과정에서 표 색상이나 매크로 body가 유실된 경우에도 validator가 이를 감지할 수 있어야 합니다.
 
 ## 고급 입력값
 

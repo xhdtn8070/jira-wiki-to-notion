@@ -65,6 +65,7 @@ This skill supports three workflows:
 - If draw.io raw data is unavailable, keep the rendered image and record the diagram as `image-only` in the evidence bundle.
 - If raw diagram upload to Notion fails, keep the downloaded raw file in the bundle and surface the gap through validation and manual follow-up output.
 - If imported macro content such as tabs or expand blocks was flattened into artifact text, rebuild the structure before declaring success.
+- Validation should cross-check raw source markers such as semantic table highlight colors against normalized output so normalization blind spots do not silently pass.
 
 ## Minimal Shared Inputs
 
@@ -86,6 +87,7 @@ If the source page has descendants, interpret `target_notion_url` as the root of
 The skill should derive the Confluence `pageId` from `source_jira_url`, inspect or create the target Notion page from `target_notion_url`, and only ask for extra inputs when the user wants advanced control.
 
 For `validate_existing`, the agent should also save the current Notion page fetch to a local text file before running the validator script.
+Validation should prefer the archived raw source page JSON plus normalized output together, so the validator can detect when normalization dropped semantic markers such as colored tables before repair or sign-off.
 
 ## Advanced Inputs
 

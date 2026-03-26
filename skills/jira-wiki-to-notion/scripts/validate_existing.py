@@ -48,6 +48,10 @@ NOTION_ID_RE = re.compile(r"([0-9a-f]{32})", re.IGNORECASE)
 TABS_RE = re.compile(r"<tabs>", re.IGNORECASE)
 DETAILS_RE = re.compile(r"<details\b|toggle=\"true\"", re.IGNORECASE)
 LEGACY_EXPAND_RE = re.compile(r"여기를 클릭하여 펼치기|click to expand", re.IGNORECASE)
+TAB_PLACEHOLDER_RE = re.compile(r"빈\s*탭(?:입니다)?|empty\s+tab", re.IGNORECASE)
+TAG_ONLY_RE = re.compile(r"^</?[a-z0-9_-]+(?:\s+[^>]*)?>$", re.IGNORECASE)
+RAW_SOURCE_COLOR_MARKER_RE = re.compile(r"data-highlight-colour\s*=|highlight-#[0-9a-f]{6}", re.IGNORECASE)
+RAW_SOURCE_UI_TAB_RE = re.compile(r'ac:name=["\']ui-tab["\']', re.IGNORECASE)
 MANUAL_FOLLOWUP_PATTERNS = (
     re.compile(r"manual confirmation", re.IGNORECASE),
     re.compile(r"manual follow-?up", re.IGNORECASE),
@@ -117,6 +121,31 @@ def dedupe(items: list[str]) -> list[str]:
         seen.add(item)
         unique.append(item)
     return unique
+
+
+def preferred_source_body_value(source_page_payload: dict[str, Any] | None) -> tuple[str, str]:
+    if not isinstance(source_page_payload, dict):
+        return "", ""
+
+    page = source_page_payload.get("page") or {}
+    body = page.get("body") or {}
+    for key in ("storage", "export_view", "view", "styled_view"):
+        value = (((body.get(key) or {}).get("value")) or "").strip()
+        if value:
+            return key, value
+    return "", ""
+
+
+def raw_source_indicators(source_page_payload: dict[str, Any] | None) -> dict[str, Any]:
+    body_key, body_value = preferred_source_body_value(source_page_payload)
+    if not body_value:
+        return {"body_key": body_key, "color_marker_hits": 0, "ui_tab_hits": 0}
+
+    return {
+        "body_key": body_key,
+        "color_marker_hits": len(RAW_SOURCE_COLOR_MARKER_RE.findall(body_value)),
+        "ui_tab_hits": len(RAW_SOURCE_UI_TAB_RE.findall(body_value)),
+    }
 
 
 def run_python_script(script_path: Path, args: list[str]) -> None:
@@ -283,12 +312,144 @@ def notion_section_body(notion_info: dict[str, Any], heading: str) -> str:
     return str(notion_info["section_bodies"].get(normalize_heading(heading), "") or "")
 
 
+def strip_markup(value: str) -> str:
+    cleaned = re.sub(r"<[^>]+>", " ", value)
+    cleaned = re.sub(r"[\\*_`]+", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def parse_notion_tabs(section_body: str) -> list[list[dict[str, Any]]]:
+    groups: list[list[dict[str, Any]]] = []
+    lines = section_body.splitlines()
+    index = 0
+    while index < len(lines):
+        if lines[index].strip().lower() != "<tabs>":
+            index += 1
+            continue
+        index += 1
+        group: list[dict[str, Any]] = []
+        while index < len(lines):
+            stripped = lines[index].strip()
+            lowered = stripped.lower()
+            if lowered == "</tabs>":
+                index += 1
+                break
+            if lowered != "<tab>":
+                index += 1
+                continue
+
+            index += 1
+            title = ""
+            body_lines: list[str] = []
+            while index < len(lines):
+                candidate = lines[index]
+                stripped_candidate = candidate.strip()
+                lowered_candidate = stripped_candidate.lower()
+                if lowered_candidate == "</tab>":
+                    index += 1
+                    break
+                if not title and stripped_candidate:
+                    title_candidate = strip_markup(stripped_candidate)
+                    if title_candidate:
+                        title = title_candidate
+                        index += 1
+                        continue
+                body_lines.append(candidate)
+                index += 1
+
+            body = "\n".join(body_lines).strip()
+            group.append(
+                {
+                    "title": title,
+                    "normalized_title": normalize_heading(title),
+                    "body": body,
+                    "has_placeholder": bool(TAB_PLACEHOLDER_RE.search(body)),
+                    "has_meaningful_body": tab_body_has_meaningful_content(body),
+                }
+            )
+        if group:
+            groups.append(group)
+    return groups
+
+
 def section_has_tabs(section_body: str) -> bool:
     return bool(TABS_RE.search(section_body))
 
 
 def section_has_toggle(section_body: str) -> bool:
     return bool(DETAILS_RE.search(section_body))
+
+
+def tab_body_has_meaningful_content(body: str) -> bool:
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if TAB_PLACEHOLDER_RE.search(stripped):
+            continue
+        if stripped.startswith("![]("):
+            return True
+        if TAG_ONLY_RE.match(stripped):
+            continue
+        if strip_markup(stripped):
+            return True
+    return False
+
+
+def source_blocks_have_meaningful_content(blocks: list[dict[str, Any]]) -> bool:
+    for block in blocks:
+        block_type = str(block.get("type") or "")
+        if block_type in {"table", "diagram", "image"}:
+            return True
+        if block_type == "list":
+            if any(strip_markup(str(item)) for item in block.get("items", [])):
+                return True
+            continue
+        if block_type == "toggle":
+            if source_blocks_have_meaningful_content(block.get("blocks", [])):
+                return True
+            continue
+        if block_type == "tabs":
+            for tab in block.get("tabs", []):
+                if source_blocks_have_meaningful_content(tab.get("blocks", [])):
+                    return True
+            continue
+        text = strip_markup(str(block.get("text") or ""))
+        if text:
+            return True
+    return False
+
+
+def source_section_by_heading(normalized_source: dict[str, Any], heading: str) -> dict[str, Any] | None:
+    normalized_heading = normalize_heading(heading)
+    for section in normalized_source.get("sections", []):
+        if normalize_heading(str(section.get("heading") or "")) == normalized_heading:
+            return section
+    return None
+
+
+def source_tab_groups(normalized_source: dict[str, Any], heading: str) -> list[list[dict[str, Any]]]:
+    section = source_section_by_heading(normalized_source, heading)
+    if not section:
+        return []
+
+    groups: list[list[dict[str, Any]]] = []
+    for block in section.get("blocks", []):
+        if block.get("type") != "tabs":
+            continue
+        group: list[dict[str, Any]] = []
+        for tab in block.get("tabs", []):
+            title = str(tab.get("title") or "").strip()
+            group.append(
+                {
+                    "title": title,
+                    "normalized_title": normalize_heading(title),
+                    "has_meaningful_body": source_blocks_have_meaningful_content(tab.get("blocks", [])),
+                }
+            )
+        if group:
+            groups.append(group)
+    return groups
 
 
 def has_safe_provenance(normalized_source: dict[str, Any], notion_info: dict[str, Any]) -> bool:
@@ -499,7 +660,11 @@ def source_image_block_count(normalized_source: dict[str, Any]) -> int:
     return count
 
 
-def build_source_fidelity_findings(normalized_source: dict[str, Any], notion_info: dict[str, Any]) -> list[dict[str, Any]]:
+def build_source_fidelity_findings(
+    normalized_source: dict[str, Any],
+    notion_info: dict[str, Any],
+    source_page_payload: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     missing_headings = ordered_missing_headings(normalized_source.get("sections", []), notion_info)
     if missing_headings:
@@ -555,6 +720,22 @@ def build_source_fidelity_findings(normalized_source: dict[str, Any], notion_inf
         )
 
     colored_tables = colored_source_table_details(normalized_source)
+    raw_indicators = raw_source_indicators(source_page_payload)
+    if raw_indicators["color_marker_hits"] and not colored_tables:
+        details = [
+            f"body={raw_indicators['body_key'] or 'unknown'}",
+            f"color_markers={raw_indicators['color_marker_hits']}",
+        ]
+        if raw_indicators["ui_tab_hits"]:
+            details.append(f"ui_tab_markers={raw_indicators['ui_tab_hits']}")
+        findings.append(
+            make_finding(
+                "source_normalization_color_markers_lost",
+                "warn",
+                "The raw source contains semantic color markers, but normalization produced no colored source tables.",
+                details,
+            )
+        )
     if colored_tables and not notion_info["table_color_tokens"]:
         findings.append(
             make_finding(
@@ -589,9 +770,41 @@ def build_source_fidelity_findings(normalized_source: dict[str, Any], notion_inf
             )
         )
 
-    missing_tabs = [
-        heading for heading in source_sections_with_block_type(normalized_source, "tabs") if not section_has_tabs(notion_section_body(notion_info, heading))
-    ]
+    missing_tabs: list[str] = []
+    tab_title_mismatches: list[str] = []
+    tab_body_missing: list[str] = []
+    tab_placeholders: list[str] = []
+    for heading in source_sections_with_block_type(normalized_source, "tabs"):
+        section_body = notion_section_body(notion_info, heading)
+        if not section_has_tabs(section_body):
+            missing_tabs.append(heading)
+            continue
+
+        source_groups = source_tab_groups(normalized_source, heading)
+        target_groups = parse_notion_tabs(section_body)
+        if len(target_groups) < len(source_groups):
+            missing_tabs.append(heading)
+            continue
+
+        for index, source_group in enumerate(source_groups):
+            target_group = target_groups[index]
+            source_titles = [tab["normalized_title"] for tab in source_group]
+            target_titles = [tab["normalized_title"] for tab in target_group]
+            if source_titles != target_titles:
+                tab_title_mismatches.append(
+                    f"{heading}: expected [{', '.join(tab['title'] for tab in source_group)}] | found [{', '.join(tab['title'] for tab in target_group)}]"
+                )
+                continue
+            for source_tab, target_tab in zip(source_group, target_group):
+                if not source_tab["has_meaningful_body"]:
+                    continue
+                detail = f"{heading} :: {source_tab['title']}"
+                if target_tab["has_placeholder"]:
+                    tab_placeholders.append(detail)
+                    continue
+                if not target_tab["has_meaningful_body"]:
+                    tab_body_missing.append(detail)
+
     if missing_tabs:
         findings.append(
             make_finding(
@@ -599,6 +812,33 @@ def build_source_fidelity_findings(normalized_source: dict[str, Any], notion_inf
                 "fail",
                 "The source contains ui-tabs/ui-tab content, but the corresponding Notion sections do not contain tabs.",
                 missing_tabs,
+            )
+        )
+    if tab_title_mismatches:
+        findings.append(
+            make_finding(
+                "source_tab_titles_mismatch",
+                "fail",
+                "The source tab titles or order do not match the Notion tab group.",
+                tab_title_mismatches,
+            )
+        )
+    if tab_body_missing:
+        findings.append(
+            make_finding(
+                "source_tab_bodies_missing",
+                "fail",
+                "One or more source tabs have meaningful body content, but the matching Notion tabs are empty.",
+                tab_body_missing,
+            )
+        )
+    if tab_placeholders:
+        findings.append(
+            make_finding(
+                "source_tab_placeholder_present",
+                "fail",
+                "One or more Notion tabs still contain placeholder copy such as `빈 탭입니다` or `empty tab`.",
+                tab_placeholders,
             )
         )
 
@@ -800,6 +1040,9 @@ def build_suggested_actions(
         "html_artifacts_present": "Remove imported HTML or CSS artifacts and rebuild the affected content as native Notion blocks.",
         "non_native_table_markup": "Replace HTML table markup with native Notion table content.",
         "missing_source_tabs": "Rebuild source ui-tabs/ui-tab groups as native Notion tabs with the original tab titles.",
+        "source_tab_titles_mismatch": "Rebuild the Notion tab group so the tab titles and order match the source section.",
+        "source_tab_bodies_missing": "Rewrite the source tab group so each Notion tab contains the original body content inside the tab.",
+        "source_tab_placeholder_present": "Remove placeholder tab content such as `빈 탭입니다` and restore the original source tab body.",
         "missing_source_toggles": "Restore Confluence expand content as a native Notion toggle/details block.",
         "damaged_compare_sections": "Rebuild the AS-IS/TO-BE compare section as a visual comparison instead of flattened text.",
         "legacy_expand_artifacts_present": "Remove legacy expand placeholder text such as `여기를 클릭하여 펼치기...` and restore a native toggle.",
@@ -808,6 +1051,7 @@ def build_suggested_actions(
         "corrupted_shortcode_links_present": "Replace corrupted external shortcode paths like `❌` with a Notion-safe encoded form such as `%3Ax%3A` while preserving the source destination.",
         "missing_child_page_signals": "Restore or preserve child page blocks or page mentions where the source page acts as a hub.",
         "missing_meaningful_table_colors": "Rebuild meaning-bearing source table cells with the nearest Notion table cell background colors.",
+        "source_normalization_color_markers_lost": "Inspect source normalization coverage before trusting repair or validation; raw source color markers were lost before normalization.",
         "missing_diagram_sources_section": f"Add a `{DEFAULT_DIAGRAM_SECTION_TITLE}` toggle section for editable diagram sources.",
         "diagram_raw_not_uploaded": "Upload draw.io raw files into the Notion diagram sources section.",
         "diagram_image_only_not_marked": "Mark diagrams without editable raw sources as image-only in the Notion diagram sources section.",
@@ -891,9 +1135,10 @@ def build_validation_result(
     expected_operation_mode: str,
     normalized_source: dict[str, Any],
     notion_text: str,
+    source_page_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     notion_info = analyze_document(notion_text)
-    source_findings = build_source_fidelity_findings(normalized_source, notion_info)
+    source_findings = build_source_fidelity_findings(normalized_source, notion_info, source_page_payload)
     rule_findings = build_rule_compliance_findings(normalized_source, notion_info)
     manual_followups = build_manual_followups(normalized_source, notion_info, source_findings, rule_findings)
     suggested_actions = build_suggested_actions(normalized_source, notion_text, source_findings, rule_findings)
@@ -965,6 +1210,7 @@ def validate_page_common(
         insecure=insecure,
     )
     normalized_path = ensure_normalized(source_normalized_json, output_dir, scripts_dir, source_page_path)
+    source_page_payload = load_json(source_page_path)
     normalized_source = load_json(normalized_path)
     notion_text = load_text(notion_text_path)
     result = build_validation_result(
@@ -977,6 +1223,7 @@ def validate_page_common(
         expected_operation_mode=expected_operation_mode or "unknown",
         normalized_source=normalized_source,
         notion_text=notion_text,
+        source_page_payload=source_page_payload,
     )
     write_page_outputs(output_dir, notion_text_path, result)
     return result
