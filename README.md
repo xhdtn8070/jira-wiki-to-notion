@@ -2,6 +2,8 @@
 
 Public Codex skill for turning Jira/Confluence wiki pages into clean Notion documentation and validating the migrated result.
 
+Korean version: [README.ko.md](./README.ko.md)
+
 ## What It Does
 
 - Repair an existing Notion page from a Jira/Confluence source page
