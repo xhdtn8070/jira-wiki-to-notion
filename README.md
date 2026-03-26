@@ -27,6 +27,9 @@ Korean version: [README.ko.md](./README.ko.md)
 
 - Repeated headings are now matched in occurrence order during validation, which avoids false order warnings on pages that legitimately reuse the same heading text.
 - Markdown link extraction now handles URLs that contain parentheses, which keeps long Swagger, SharePoint, and sequence-diagram links from being truncated during validation.
+- Validation now fails tab groups that only preserve tab titles while leaving the original body content empty or as placeholders such as `빈 탭입니다`.
+- Source normalization now preserves semantic table colors inside standalone `ui-tab`, `ui-tabs`, and layout wrappers, and the validator cross-checks raw color markers so those blind spots do not silently pass.
+- Diagram source matching now normalizes Unicode filenames, which prevents false warnings when Korean attachment names differ only by composed vs. decomposed characters.
 
 ## Install In Codex
 

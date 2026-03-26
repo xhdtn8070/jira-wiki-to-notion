@@ -123,6 +123,28 @@ def dedupe(items: list[str]) -> list[str]:
     return unique
 
 
+def image_candidates_accounted_for(normalized_source: dict[str, Any], notion_info: dict[str, Any]) -> bool:
+    image_candidates = normalized_source.get("image_candidates") or []
+    if not image_candidates:
+        return True
+
+    diagram_section = notion_info.get("diagram_section") or {}
+    if not diagram_section.get("present"):
+        return False
+
+    accounted = set(diagram_section.get("image_only_labels") or set()) | set(
+        diagram_section.get("uploaded_labels") or set()
+    )
+    if not accounted:
+        return False
+
+    for candidate in image_candidates:
+        label_key = asset_key(str(candidate.get("filename") or candidate.get("url") or ""))
+        if label_key and label_key not in accounted:
+            return False
+    return True
+
+
 def preferred_source_body_value(source_page_payload: dict[str, Any] | None) -> tuple[str, str]:
     if not isinstance(source_page_payload, dict):
         return "", ""
@@ -1022,7 +1044,9 @@ def build_manual_followups(
         if finding["code"] == "diagram_raw_not_uploaded":
             followups.append(f"Upload editable raw diagram files for: {', '.join(finding.get('details', []))}")
 
-    if normalized_source.get("image_candidates") and notion_info["images"] == 0:
+    if normalized_source.get("image_candidates") and notion_info["images"] == 0 and not image_candidates_accounted_for(
+        normalized_source, notion_info
+    ):
         followups.append("Confirm whether source visuals should be re-added as images or retained as manual follow-up callouts.")
 
     return dedupe(followups)

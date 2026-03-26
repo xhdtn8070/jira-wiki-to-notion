@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,8 @@ STATUS_LINE_RE = re.compile(
 
 
 def asset_key(label: str) -> str:
-    return re.sub(r"\s+", " ", os.path.basename(str(label or "")).strip()).lower()
+    normalized = unicodedata.normalize("NFC", str(label or ""))
+    return re.sub(r"\s+", " ", os.path.basename(normalized).strip()).lower()
 
 
 def build_status_line(label: str, status: str) -> str:

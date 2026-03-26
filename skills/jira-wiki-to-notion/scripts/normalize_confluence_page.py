@@ -12,6 +12,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+from link_utils import sanitize_extracted_url
+
 try:
     from bs4 import BeautifulSoup
     from bs4 import NavigableString
@@ -209,12 +211,12 @@ def walk_links(node: ET.Element) -> list[dict[str, str]]:
     for link in node.iter():
         name = local_name(link.tag)
         if name == "a":
-            href = (link.get("href") or "").strip()
+            href = sanitize_extracted_url((link.get("href") or "").strip())
             text = text_content(link)
             if href:
                 links.append({"text": text or href, "href": href, "kind": "anchor"})
         if name == "url":
-            value = (link.get(f"{{{XML_NAMESPACES['ri']}}}value") or "").strip()
+            value = sanitize_extracted_url((link.get(f"{{{XML_NAMESPACES['ri']}}}value") or "").strip())
             if value:
                 links.append({"text": value, "href": value, "kind": "ri:url"})
         if name == "page":
@@ -710,12 +712,12 @@ def parse_storage_body_bs4(storage_value: str) -> dict[str, Any]:
     for tag in root.find_all(True):
         name = bs4_name(tag)
         if name == "a":
-            href = (tag.attrs.get("href") or "").strip()
+            href = sanitize_extracted_url((tag.attrs.get("href") or "").strip())
             text = bs4_text(tag)
             if href:
                 links.append({"text": text or href, "href": href, "kind": "anchor"})
         if name.endswith("url"):
-            href = (tag.attrs.get("ri:value") or tag.attrs.get("value") or "").strip()
+            href = sanitize_extracted_url((tag.attrs.get("ri:value") or tag.attrs.get("value") or "").strip())
             if href:
                 links.append({"text": href, "href": href, "kind": "ri:url"})
         if name.endswith("page"):

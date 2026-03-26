@@ -66,6 +66,7 @@ This skill supports three workflows:
 - If raw diagram upload to Notion fails, keep the downloaded raw file in the bundle and surface the gap through validation and manual follow-up output.
 - If imported macro content such as tabs or expand blocks was flattened into artifact text, rebuild the structure before declaring success.
 - Validation should cross-check raw source markers such as semantic table highlight colors against normalized output so normalization blind spots do not silently pass.
+- Broken Confluence anchor fragments created by split or malformed `nolink` markup, such as hosts ending with `-`, should be ignored during source link extraction instead of being surfaced as missing links.
 
 ## Minimal Shared Inputs
 

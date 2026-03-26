@@ -80,6 +80,8 @@ $CODEX_HOME/skill-runs/jira-wiki-to-notion/<notion-page-id>/<timestamp>/
 - draw.io raw는 확보했지만 Notion 업로드가 실패하면, raw 파일은 bundle에 남기고 validation/manual follow-up으로 추적합니다.
 - 탭/펼치기 같은 매크로가 import 과정에서 artifact text로 깨졌다면, 구조를 복구하기 전에는 성공으로 간주하지 않습니다.
 - validation 단계에서는 원본의 의미 있는 표 색상 같은 raw marker를 normalized 결과와 교차 확인해서, normalize 누락이 조용히 통과하지 않도록 해야 합니다.
+- 탭은 “존재 여부”만으로 통과시키지 않습니다. source 탭 제목 순서가 맞아야 하고, 의미 있는 본문이 있는 탭은 Notion 탭 내부에도 본문이 있어야 하며, `빈 탭입니다` 같은 placeholder는 실패로 봅니다.
+- 다이어그램 원본 첨부 파일명 비교는 Unicode 정규화를 적용해서, 한글 파일명이 composed/decomposed 차이만 있을 때 false warning이 생기지 않게 해야 합니다.
 
 ## 최소 입력값
 
@@ -109,6 +111,7 @@ source 페이지에 descendant가 있으면 `target_notion_url` 은 대응되는
 
 `validate_existing`에서는 현재 Notion 페이지를 local text dump로 저장한 뒤 validator 스크립트를 실행합니다.
 가능하면 archived raw source page JSON과 normalized output을 함께 보관하고 사용해서, normalize 과정에서 표 색상이나 매크로 body가 유실된 경우에도 validator가 이를 감지할 수 있어야 합니다.
+탭이 있는 source section은 title만 얹는 식으로 고치면 안 되고, source section 전체를 다시 렌더링해서 탭 내부 본문까지 함께 복구해야 합니다.
 
 ## 고급 입력값
 

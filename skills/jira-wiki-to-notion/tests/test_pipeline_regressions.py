@@ -8,8 +8,15 @@ from pathlib import Path
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
+from link_utils import extract_document_links, sanitize_extracted_url  # noqa: E402
 from normalize_confluence_page import parse_storage_body  # noqa: E402
-from validate_existing import analyze_document, build_source_fidelity_findings, ordered_missing_headings  # noqa: E402
+from diagram_utils import asset_key  # noqa: E402
+from validate_existing import (  # noqa: E402
+    analyze_document,
+    build_manual_followups,
+    build_source_fidelity_findings,
+    ordered_missing_headings,
+)
 
 
 STANDALONE_UI_TAB_STORAGE = """
@@ -82,6 +89,27 @@ LAYOUT_WITH_COLORED_TABLE_STORAGE = """
     </ac:layout-cell>
   </ac:layout-section>
 </ac:layout>
+""".strip()
+
+BROKEN_SPLIT_LINK_STORAGE = """
+<table class="wrapped relative-table">
+  <tbody>
+    <tr>
+      <td>
+        <p><span class="nolink"><a href="https://order-display.dev.jobkorea.co.kr">https://order-display.dev.jobkorea.co.kr</a></span></p>
+        <span class="nolink"><a href="https://order-">https://order-</a></span>
+        <span><a href="http://display.dev.albamon.com">display.dev.albamon.com</a></span>
+      </td>
+    </tr>
+  </tbody>
+</table>
+""".strip()
+
+IMAGE_ONLY_DIAGRAM_SECTION = """
+<details>
+<summary>Editable Diagram Sources</summary>
+- image2025-2-20_15-4-12.png: image-only
+</details>
 """.strip()
 
 
@@ -161,6 +189,64 @@ class PipelineRegressionTests(unittest.TestCase):
         missing = ordered_missing_headings(source_sections, notion_info)
 
         self.assertEqual(missing, [])
+
+    def test_sanitize_extracted_url_rejects_split_host_fragments(self) -> None:
+        self.assertEqual(sanitize_extracted_url("https://order-"), "")
+
+    def test_normalize_ignores_broken_split_link_fragments(self) -> None:
+        normalized = parse_storage_body(BROKEN_SPLIT_LINK_STORAGE)
+
+        hrefs = {item["href"] for item in normalized["links"]}
+        self.assertIn("https://order-display.dev.jobkorea.co.kr", hrefs)
+        self.assertIn("http://display.dev.albamon.com", hrefs)
+        self.assertNotIn("https://order-", hrefs)
+
+    def test_document_link_extraction_ignores_invalid_split_hosts(self) -> None:
+        links = extract_document_links(
+            "[broken](https://order-) [valid](https://order-display.dev.jobkorea.co.kr)"
+        )
+
+        self.assertIn("https://order-display.dev.jobkorea.co.kr", links)
+        self.assertNotIn("https://order-", links)
+
+    def test_image_only_diagram_section_clears_manual_followup_for_missing_images(self) -> None:
+        normalized_source = {
+            "summary": "",
+            "sections": [],
+            "tables": [],
+            "links": [],
+            "attachment_refs": [],
+            "image_candidates": [{"filename": "image2025-2-20_15-4-12.png"}],
+        }
+        notion_info = analyze_document(IMAGE_ONLY_DIAGRAM_SECTION)
+
+        followups = build_manual_followups(normalized_source, notion_info, [], [])
+
+        self.assertEqual(followups, [])
+
+    def test_missing_images_without_diagram_section_still_require_followup(self) -> None:
+        normalized_source = {
+            "summary": "",
+            "sections": [],
+            "tables": [],
+            "links": [],
+            "attachment_refs": [],
+            "image_candidates": [{"filename": "image2025-2-20_15-4-12.png"}],
+        }
+        notion_info = analyze_document("# Dummy\n")
+
+        followups = build_manual_followups(normalized_source, notion_info, [], [])
+
+        self.assertIn(
+            "Confirm whether source visuals should be re-added as images or retained as manual follow-up callouts.",
+            followups,
+        )
+
+    def test_asset_key_normalizes_composed_and_decomposed_unicode(self) -> None:
+        composed = "구)CPC API 통합.drawio"
+        decomposed = "구)CPC API 통합.drawio"
+
+        self.assertEqual(asset_key(composed), asset_key(decomposed))
 
 
 if __name__ == "__main__":

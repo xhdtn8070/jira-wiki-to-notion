@@ -27,6 +27,9 @@ Jira/Confluence 위키 페이지를 Notion 문서로 정리하고, 이미 옮겨
 
 - 같은 제목의 헤딩이 여러 번 반복되는 문서는 occurrence 순서대로 비교해서, 정상 문서가 잘못된 순서 경고를 받지 않도록 했습니다.
 - Markdown 링크 안의 URL에 괄호가 들어가도 끝까지 추출하도록 보완해서, 긴 Swagger, SharePoint, sequence diagram 링크가 validation 중간에 잘리지 않게 했습니다.
+- 탭 제목만 남고 본문이 비어 있거나 `빈 탭입니다` 같은 placeholder가 남은 탭 그룹은 이제 validation에서 실패로 처리합니다.
+- standalone `ui-tab`, `ui-tabs`, layout wrapper 안의 의미 있는 표 색상을 normalize 단계에서 보존하고, validator가 raw color marker까지 교차검증해서 normalize blind spot이 조용히 통과하지 않게 했습니다.
+- 다이어그램 원본 파일명 비교는 Unicode 정규화를 적용해서, 한글 첨부명이 composed/decomposed 차이만 있을 때 생기던 false warning을 줄였습니다.
 
 ## Codex에 설치하기
 

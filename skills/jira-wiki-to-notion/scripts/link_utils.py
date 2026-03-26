@@ -14,12 +14,33 @@ BROKEN_X_SEGMENT_RE = re.compile(r"/(?:%E2%9D%8C|❌)/", re.IGNORECASE)
 TRAILING_URL_PUNCTUATION = ".,;:!?)]}>"
 
 
+def is_plausible_url(url: str) -> bool:
+    value = html.unescape(url.strip())
+    if not value.lower().startswith(("http://", "https://")):
+        return bool(value)
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        return False
+    if not parsed.scheme or not parsed.netloc:
+        return False
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return False
+    for label in host.split("."):
+        if not label or label.startswith("-") or label.endswith("-"):
+            return False
+    return True
+
+
 def sanitize_extracted_url(url: str) -> str:
     value = html.unescape(url.strip())
     if "](" in value:
         value = value.split("](", 1)[0]
     while value and value[-1] in TRAILING_URL_PUNCTUATION:
         value = value[:-1]
+    if value.lower().startswith(("http://", "https://")) and not is_plausible_url(value):
+        return ""
     return value.strip()
 
 
